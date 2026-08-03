@@ -1,0 +1,100 @@
+# Reusable action to pick a runner for a job.
+#
+# Looks at the self-hosted runners registered on the calling repository and,
+# given the labels a job needs (e.g. 'Linux,X64'), returns the labels of a
+# suitable runner if one is online. A runner is suitable when it is online and
+# its labels are a superset of the required labels — so a Windows runner will
+# never be chosen for a Linux job and vice versa.
+#
+# Falls back to 'default-runs-on' when no matching runner is online, when no
+# labels are required and no self-hosted runner is online, or when the token is
+# missing / lacks permission (e.g. in forks).
+
+name: Determine Runner
+description: >
+  Selects a self-hosted runner on the calling repository whose labels satisfy
+  the required labels and that is currently online, falling back to a default
+  runner (e.g. ubuntu-latest) when none is available.
+
+inputs:
+  runner-token:
+    description: >
+      Token for querying repository runners. Requires a fine-grained PAT with
+      Administration:read scoped to the repository (or a token with the
+      equivalent permission). Falls back gracefully to default-runs-on if unset.
+    required: true
+  required-labels:
+    description: >
+      Comma-separated labels a runner must have to be eligible, e.g. 'Linux,X64'
+      or 'Windows,X64'. Matching is case-insensitive. Leave empty to accept any
+      online self-hosted runner.
+    required: false
+    default: ''
+  default-runs-on:
+    description: >
+      Fallback runner label(s) to use when no suitable self-hosted runner is
+      available. Comma-separated for multiple labels (e.g. 'ubuntu-latest').
+    required: false
+    default: 'ubuntu-latest'
+
+outputs:
+  runner:
+    description: >
+      JSON array of runner labels to use for the job. Consume it via fromJSON in
+      the consuming job's runs-on. Falls back to default-runs-on if no suitable
+      self-hosted runner is online.
+    value: ${{ steps.check.outputs.runner }}
+  runner-name:
+    description: Name of the selected online self-hosted runner, if any.
+    value: ${{ steps.check.outputs.runner-name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select a suitable runner
+      shell: bash
+      id: check
+      env:
+        GH_TOKEN: ${{ inputs.runner-token }}
+        REQUIRED_LABELS: ${{ inputs.required-labels }}
+        DEFAULT_RUNS_ON: ${{ inputs.default-runs-on }}
+        REPOSITORY: ${{ github.repository }}
+      run: |
+        # Normalize inputs into JSON arrays (comma-separated, whitespace-trimmed).
+        REQUIRED=$(jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(length>0))' <<<"$REQUIRED_LABELS")
+        FALLBACK=$(jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(length>0))' <<<"$DEFAULT_RUNS_ON")
+
+        # runs-on to use when a suitable self-hosted runner is found:
+        # 'self-hosted' plus the required labels, deduplicated case-insensitively.
+        SELECTED=$(jq -c '
+          (["self-hosted"] + .)
+          | reduce .[] as $x ([]; if any(.[]; ascii_downcase == ($x | ascii_downcase)) then . else . + [$x] end)
+        ' <<<"$REQUIRED")
+
+        RUNNER="$FALLBACK"
+        RUNNER_NAME=""
+
+        if RUNNERS=$(gh api "repos/${REPOSITORY}/actions/runners?per_page=100" 2>/dev/null); then
+          # Pick the first online runner whose (lowercased) labels contain every
+          # required label. With no required labels, any online runner matches.
+          RUNNER_NAME=$(jq -r --argjson req "$REQUIRED" '
+            [ .runners[]
+              | select(.status == "online")
+              | select( (($req | map(ascii_downcase)) - [.labels[].name | ascii_downcase]) == [] )
+              | .name
+            ] | first // empty
+          ' <<<"$RUNNERS")
+
+          if [ -n "$RUNNER_NAME" ]; then
+            RUNNER="$SELECTED"
+            echo "Selected self-hosted runner '$RUNNER_NAME' matching labels: ${REQUIRED_LABELS:-<any>}."
+          else
+            echo "::warning::No online self-hosted runner matches required labels '${REQUIRED_LABELS:-<any>}'. Falling back to default."
+          fi
+        else
+          echo "::warning::Could not query repository runners (missing token or permission). Falling back to default."
+        fi
+
+        echo "Using runner: $RUNNER"
+        echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
+        echo "runner-name=$RUNNER_NAME" >> "$GITHUB_OUTPUT"
