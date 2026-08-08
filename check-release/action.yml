@@ -57,10 +57,10 @@ runs:
         COMMIT_MSG=$(git log -1 --pretty=%B)
         echo "Commit message: $COMMIT_MSG"
 
-        if echo "$COMMIT_MSG" | grep -qiE '^(ci|docs|build|chore)(\(.+\))?:'; then
+        if echo "$COMMIT_MSG" | grep -qiE '^(ci|docs|build|chore|tests)(\(.+\))?:'; then
           echo "should_release=false" >> $GITHUB_OUTPUT
           echo "is_manual_release=false" >> $GITHUB_OUTPUT
-          echo "skip_reason=Commit message indicates non-code change (ci/docs/build/chore)" >> $GITHUB_OUTPUT
+          echo "skip_reason=Commit message indicates non-code change (ci/docs/build/chore/tests)" >> $GITHUB_OUTPUT
           exit 0
         fi
 
