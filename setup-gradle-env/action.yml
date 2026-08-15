@@ -10,6 +10,10 @@ inputs:
     description: JDK distribution to install (temurin, microsoft, corretto, etc.)
     required: false
     default: 'temurin'
+  gradlew-path:
+    description: Path to the Gradle wrapper script (gradlew)
+    required: false
+    default: './gradlew'
 
 runs:
   using: composite
@@ -28,4 +32,4 @@ runs:
 
     - name: Make Gradle Executable
       shell: bash
-      run: chmod +x ./gradlew
+      run: chmod +x ${{ inputs.gradlew-path }}
