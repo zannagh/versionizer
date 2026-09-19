@@ -14,21 +14,32 @@ inputs:
     description: Path to the Gradle wrapper script (gradlew)
     required: false
     default: './gradlew'
+  cache-provider:
+    description: >
+      Gradle caching implementation. 'basic' uses the MIT-licensed provider built on
+      the GitHub Actions cache. 'enhanced' uses Gradle's proprietary
+      gradle-actions-caching component, whose use implies acceptance of the Gradle
+      Terms of Use (https://gradle.com/legal/terms-of-use/). Defaults to 'basic' so
+      that no proprietary code runs unless you opt in.
+    required: false
+    default: 'basic'
 
 runs:
   using: composite
   steps:
     - name: Validate Gradle Wrapper
-      uses: gradle/actions/wrapper-validation@v5
+      uses: gradle/actions/wrapper-validation@v6
 
     - name: Setup JDK
-      uses: actions/setup-java@v5
+      uses: actions/setup-java@v6
       with:
         java-version: ${{ inputs.java-version }}
         distribution: ${{ inputs.java-distribution }}
 
     - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v5
+      uses: gradle/actions/setup-gradle@v6
+      with:
+        cache-provider: ${{ inputs.cache-provider }}
 
     - name: Make Gradle Executable
       shell: bash
