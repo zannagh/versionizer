@@ -7,7 +7,7 @@ Reusable GitHub Actions and build tooling for consistent semantic versioning acr
 All actions are composite and can be referenced as:
 
 ```yaml
-uses: zannagh/versionizer/<action>@v1
+uses: zannagh/versionizer/<action>@v2
 ```
 
 ### `calculate-version`
@@ -48,11 +48,11 @@ Sets up GitVersion and calculates semantic version properties from git history. 
 
 ```yaml
 # Minimal — uses bundled continuous-deployment config if no GitVersion.yml in repo
-- uses: actions/checkout@v6
+- uses: actions/checkout@v7
   with:
     fetch-depth: 0  # Required for GitVersion
 
-- uses: zannagh/versionizer/calculate-version@v1
+- uses: zannagh/versionizer/calculate-version@v2
   id: version
 
 - run: echo "Version is ${{ steps.version.outputs.fullSemVer }}"
@@ -60,7 +60,7 @@ Sets up GitVersion and calculates semantic version properties from git history. 
 
 ```yaml
 # .NET project — use the continuous-delivery strategy
-- uses: zannagh/versionizer/calculate-version@v1
+- uses: zannagh/versionizer/calculate-version@v2
   id: version
   with:
     strategy: continuous-delivery
@@ -68,7 +68,7 @@ Sets up GitVersion and calculates semantic version properties from git history. 
 
 ```yaml
 # Inject a custom config file
-- uses: zannagh/versionizer/calculate-version@v1
+- uses: zannagh/versionizer/calculate-version@v2
   id: version
   with:
     config-file: ./my-custom-gitversion.yml
@@ -101,7 +101,7 @@ Commits prefixed with `ci:`, `docs:`, `build:`, or `chore:` are considered non-c
 **Usage:**
 
 ```yaml
-- uses: zannagh/versionizer/check-release@v1
+- uses: zannagh/versionizer/check-release@v2
   id: release-check
   with:
     event-name: ${{ github.event_name }}
@@ -140,7 +140,7 @@ Computes a final version string from GitVersion outputs and release context. For
 **Usage:**
 
 ```yaml
-- uses: zannagh/versionizer/determine-version@v1
+- uses: zannagh/versionizer/determine-version@v2
   id: mod-ver
   with:
     is-manual-release: ${{ steps.release-check.outputs.is_manual_release }}
@@ -175,7 +175,7 @@ Generates changelog content from git history (automatic releases) or the GitHub 
 **Usage:**
 
 ```yaml
-- uses: zannagh/versionizer/generate-changelog@v1
+- uses: zannagh/versionizer/generate-changelog@v2
   id: changelog
   with:
     is-manual-release: ${{ steps.release-check.outputs.is_manual_release }}
@@ -210,7 +210,7 @@ Creates a GitHub prerelease from build artifacts. Downloads the specified artifa
 **Usage:**
 
 ```yaml
-- uses: zannagh/versionizer/create-prerelease@v1
+- uses: zannagh/versionizer/create-prerelease@v2
   with:
     version: ${{ steps.mod-ver.outputs.version }}
     changelog: ${{ steps.changelog.outputs.content }}
@@ -245,7 +245,7 @@ Generates a comprehensive GitHub Actions step summary with job results, version 
 **Usage:**
 
 ```yaml
-- uses: zannagh/versionizer/workflow-summary@v1
+- uses: zannagh/versionizer/workflow-summary@v2
   with:
     version: ${{ needs.analyze.outputs.version }}
     is-prerelease: ${{ needs.analyze.outputs.is_prerelease }}
@@ -280,13 +280,15 @@ Sets up a Java/Kotlin Gradle build environment: validates the Gradle wrapper, in
 |-------|---------|-------------|
 | `java-version` | `25` | JDK version |
 | `java-distribution` | `temurin` | JDK distribution (`temurin`, `microsoft`, `corretto`, etc.) |
+| `gradlew-path` | `./gradlew` | Path to the Gradle wrapper script |
+| `cache-provider` | `basic` | Gradle caching implementation. `basic` is MIT-licensed. `enhanced` uses Gradle's proprietary `gradle-actions-caching` component and implies acceptance of the [Gradle Terms of Use](https://gradle.com/legal/terms-of-use/). |
 
 **Usage:**
 
 ```yaml
-- uses: actions/checkout@v6
+- uses: actions/checkout@v7
 
-- uses: zannagh/versionizer/setup-gradle-env@v1
+- uses: zannagh/versionizer/setup-gradle-env@v2
   with:
     java-version: '21'
 
@@ -311,11 +313,11 @@ Sets up the .NET SDK with optional NuGet private feed authentication and GitVers
 **Usage:**
 
 ```yaml
-- uses: actions/checkout@v6
+- uses: actions/checkout@v7
   with:
     fetch-depth: 0
 
-- uses: zannagh/versionizer/setup-dotnet-env@v1
+- uses: zannagh/versionizer/setup-dotnet-env@v2
   with:
     dotnet-version: '9.0.x'
     nuget-source-url: https://nuget.pkg.github.com/my-org/index.json
@@ -419,21 +421,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: zannagh/versionizer/setup-gradle-env@v1
+      - uses: zannagh/versionizer/setup-gradle-env@v2
 
-      - uses: zannagh/versionizer/calculate-version@v1
+      - uses: zannagh/versionizer/calculate-version@v2
         id: version
 
-      - uses: zannagh/versionizer/check-release@v1
+      - uses: zannagh/versionizer/check-release@v2
         id: release-check
         with:
           event-name: ${{ github.event_name }}
 
-      - uses: zannagh/versionizer/determine-version@v1
+      - uses: zannagh/versionizer/determine-version@v2
         id: mod-ver
         with:
           is-manual-release: ${{ steps.release-check.outputs.is_manual_release }}
@@ -456,11 +458,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: zannagh/versionizer/setup-dotnet-env@v1
+      - uses: zannagh/versionizer/setup-dotnet-env@v2
         with:
           nuget-source-url: https://nuget.pkg.github.com/my-org/index.json
           nuget-auth-token: ${{ secrets.PACKAGES_READ_PAT }}
