@@ -112,12 +112,12 @@ runs:
         fi
 
     - name: Setup GitVersion
-      uses: gittools/actions/gitversion/setup@v4.2.0
+      uses: gittools/actions/gitversion/setup@v4.7.0
       with:
         versionSpec: ${{ inputs.gitversion-version }}
 
     - name: Execute GitVersion
       id: gitversion
-      uses: gittools/actions/gitversion/execute@v4.2.0
+      uses: gittools/actions/gitversion/execute@v4.7.0
       with:
         configFilePath: ${{ steps.config.outputs.path }}
