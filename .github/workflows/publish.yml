@@ -31,7 +31,7 @@ jobs:
   # ============================================================================
   analyze:
     name: Analyze Changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       should_release: ${{ steps.release-check.outputs.should_release }}
       is_manual_release: ${{ steps.release-check.outputs.is_manual_release }}
@@ -85,7 +85,7 @@ jobs:
   # ============================================================================
   validate-version:
     name: Validate Release Version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: analyze
     if: needs.analyze.outputs.is_manual_release == 'true'
     steps:
@@ -118,7 +118,7 @@ jobs:
   # ============================================================================
   pack:
     name: Pack NuGet
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: analyze
     if: needs.analyze.outputs.should_release == 'true'
     steps:
@@ -149,7 +149,7 @@ jobs:
   # ============================================================================
   changelog:
     name: Generate Changelog
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, pack]
     if: needs.analyze.outputs.should_release == 'true'
     outputs:
@@ -174,7 +174,7 @@ jobs:
   # ============================================================================
   create-prerelease:
     name: Create GitHub Prerelease
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, pack, changelog]
     if: |
       needs.analyze.outputs.should_release == 'true' &&
@@ -199,7 +199,7 @@ jobs:
   # ============================================================================
   upload-to-release:
     name: Upload to GitHub Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, pack, validate-version]
     if: needs.analyze.outputs.is_manual_release == 'true'
     permissions:
@@ -221,7 +221,7 @@ jobs:
   # ============================================================================
   update-major-tag:
     name: Update Major Version Tag
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, upload-to-release]
     if: |
       needs.analyze.outputs.is_manual_release == 'true' &&
@@ -247,7 +247,7 @@ jobs:
   # ============================================================================
   publish-nuget:
     name: Publish to GitHub Packages
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, pack]
     if: |
       needs.analyze.outputs.should_release == 'true' &&
@@ -296,7 +296,7 @@ jobs:
   # ============================================================================
   summary:
     name: Workflow Summary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [analyze, validate-version, pack, changelog, create-prerelease, upload-to-release, update-major-tag, publish-nuget]
     if: always()
     steps:
