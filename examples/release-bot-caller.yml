@@ -1,0 +1,32 @@
+# Caller workflow for the versionizer release bot (v3).
+# Copy to .github/workflows/release.yml in your repository.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: zannagh/versionizer/.github/workflows/release.yml@v3
+    # with:
+    #   mode: release        # default: `mode` in .github/versionizer.yml, else dry-run
+    #   tag-prefix: v
+    #   runs-on: ubuntu-latest
+
+  publish:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: echo "Publishing $VERSION"
