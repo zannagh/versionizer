@@ -1,30 +1,68 @@
 #!/usr/bin/env bash
 # Sourced helper: parse conventional commits into TSV records.
 # Record: sha<TAB>type<TAB>breaking(0|1)<TAB>scope<TAB>description
+#
+# Counted as commits: every conventional subject (merge commits included),
+# plus body lines of the form `* type(scope)!: text` or `- type: text` in
+# non-merge commits (squash merges list their commits that way).
+
+CC_SUBJECT_RE='^([a-zA-Z]+)(\(([^)]*)\))?(!)?:[[:space:]]+(.+)$'
+CC_BULLET_RE='^[[:space:]]*[*-][[:space:]]+([a-zA-Z]+)(\(([^)]*)\))?(!)?:[[:space:]]+(.+)$'
+
+# parse_cc TEXT REGEX: sets cc_type, cc_scope, cc_breaking, cc_desc.
+parse_cc() {
+  [[ "$1" =~ $2 ]] || return 1
+  cc_type="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+  cc_scope="${BASH_REMATCH[3]}"
+  cc_desc="${BASH_REMATCH[5]}"
+  cc_breaking=0
+  if [ -n "${BASH_REMATCH[4]}" ]; then cc_breaking=1; fi
+  return 0
+}
+
+# True if the last paragraph of the body has a BREAKING CHANGE footer line.
+has_breaking_footer() {
+  printf '%s\n' "$1" \
+    | awk 'BEGIN { RS = "" } { last = $0 } END { print last }' \
+    | grep -E '^BREAKING[ -]CHANGE:' > /dev/null
+}
+
+print_record() { # sha type breaking scope desc
+  printf '%s\t%s\t%s\t%s\t%s\n' "${1:0:7}" "$2" "$3" "$4" "$5"
+}
+
+subject_record() { # sha subject body is_merge
+  local sha="$1" subj="$2" body="$3" is_merge="$4"
+  cc_type="other"; cc_scope=""; cc_breaking=0; cc_desc="$subj"
+  if ! parse_cc "$subj" "$CC_SUBJECT_RE" && [ "$is_merge" = 1 ]; then
+    return 0
+  fi
+  if has_breaking_footer "$body"; then cc_breaking=1; fi
+  print_record "$sha" "$cc_type" "$cc_breaking" "$cc_scope" "$cc_desc"
+}
+
+bullet_records() { # sha body
+  local line
+  while IFS= read -r line; do
+    if parse_cc "$line" "$CC_BULLET_RE"; then
+      print_record "$1" "$cc_type" "$cc_breaking" "$cc_scope" "$cc_desc"
+    fi
+  done <<< "$2"
+}
 
 commits_tsv() {
-  local range="${1:-HEAD}"
-  local re='^([a-zA-Z]+)(\(([^)]*)\))?(!)?:[[:space:]]+(.+)$'
-  local rec sha rest subj body type scope breaking desc
+  local range="${1:-HEAD}" rec sha rest parents subj body is_merge
   while IFS= read -r -d $'\x1e' rec; do
     rec="${rec#"${rec%%[![:space:]]*}"}"
-    [ -z "$rec" ] && continue
-    sha="${rec%%$'\x1f'*}"
-    rest="${rec#*$'\x1f'}"
-    subj="${rest%%$'\x1f'*}"
-    body="${rest#*$'\x1f'}"
-    type="other"; scope=""; breaking=0; desc="$subj"
-    if [[ "$subj" =~ $re ]]; then
-      type="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
-      scope="${BASH_REMATCH[3]}"
-      desc="${BASH_REMATCH[5]}"
-      [ -n "${BASH_REMATCH[4]}" ] && breaking=1
-    fi
-    if printf '%s\n' "$body" | grep -qE '^BREAKING[ -]CHANGE:'; then
-      breaking=1
-    fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "${sha:0:7}" "$type" "$breaking" "$scope" "$desc"
-  done < <(git log --no-merges --format='%H%x1f%s%x1f%b%x1e' "$range")
+    if [ -z "$rec" ]; then continue; fi
+    sha="${rec%%$'\x1f'*}"; rest="${rec#*$'\x1f'}"
+    parents="${rest%%$'\x1f'*}"; rest="${rest#*$'\x1f'}"
+    subj="${rest%%$'\x1f'*}"; body="${rest#*$'\x1f'}"
+    is_merge=0
+    if [[ "$parents" == *" "* ]]; then is_merge=1; fi
+    subject_record "$sha" "$subj" "$body" "$is_merge"
+    if [ "$is_merge" = 0 ]; then bullet_records "$sha" "$body"; fi
+  done < <(git log --format='%H%x1f%P%x1f%s%x1f%b%x1e' "$range")
 }
 
 # Highest bump level in a TSV stream: 0 none, 1 patch, 2 minor, 3 major.
@@ -36,8 +74,8 @@ bump_level() {
       feat) l=2 ;;
       fix | perf) l=1 ;;
     esac
-    [ "$breaking" = "1" ] && l=3
-    [ "$l" -gt "$level" ] && level="$l"
+    if [ "$breaking" = "1" ]; then l=3; fi
+    if [ "$l" -gt "$level" ]; then level="$l"; fi
   done
   echo "$level"
 }

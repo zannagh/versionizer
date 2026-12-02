@@ -92,6 +92,89 @@ order="$(grep '^###' "$work/changelog.md" | tr '\n' '|')"
   && { pass=$((pass + 1)); echo "ok   changelog grouped: $order"; } \
   || { fail=$((fail + 1)); echo "FAIL changelog order: $order"; }
 
+ok_if() { # name condition-exit-status
+  if [ "$2" -eq 0 ]; then pass=$((pass + 1)); echo "ok   $1"
+  else fail=$((fail + 1)); echo "FAIL $1"; printf '%s\n' "$out" | sed 's/^/     /'; fi
+}
+
+# 2: an already-tagged HEAD still writes an (empty) changelog file
+new_repo tagged-changelog; c -m "feat: x"; git tag v1.0.0
+run --changelog-file "$work/tagged.md"; rc=$?
+[ "$rc" -eq 0 ] && [ -f "$work/tagged.md" ] && [ ! -s "$work/tagged.md" ]; ok_if "tagged HEAD writes empty changelog" $?
+
+# 3: non-stable tags on HEAD must not crash
+new_repo only-floating; c -m "feat: a"; git tag v1
+run; rc=$?; ok_if "floating tag only: exit 0" "$rc"; check "floating tag only" true 0.1.0
+new_repo only-pre; c -m "feat: a"; git tag v1.3.0-pre.1
+run; rc=$?; ok_if "prerelease tag only: exit 0" "$rc"; check "prerelease tag only" true 0.1.0
+new_repo pre-and-stable; c -m "feat: a"; git tag v1.3.0-pre.1; git tag v1.3.0
+run; rc=$?; ok_if "prerelease plus stable: exit 0" "$rc"; check "prerelease plus stable" false 1.3.0
+new_repo many-tags; c -m "chore: init"
+for i in $(seq 0 99); do git tag "v1.$i.0"; done
+c -m "feat: more"
+run; rc=$?; ok_if "100 stable tags: exit 0" "$rc"; check "100 stable tags" true 1.100.0
+
+# 4: only the tip of the branch releases
+new_repo old-commit; c -m "chore: init"; git tag v1.2.0; c -m "fix: old"; c -m "feat: new"; git tag v1.3.0
+git checkout -q main~1
+run --branch-ref main; rc=$?; ok_if "old commit: exit 0" "$rc"; check "HEAD behind branch tip" false ""
+case "$(get reason)" in *"not the tip of main"*) ok_if "old commit reason" 0 ;; *) ok_if "old commit reason" 1 ;; esac
+git checkout -q main; git tag -d v1.3.0 > /dev/null; c -m "fix: tip"
+run --branch-ref main; check "HEAD at branch tip" true 1.3.0
+
+# 7: an existing tag for the computed version fails the run
+new_repo tag-elsewhere; c -m "chore: init"; git tag v1.2.0
+git checkout -q -b other; c -m "chore: x"; git tag v1.3.0; git checkout -q main
+c -m "feat: y"
+run; rc=$?
+[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -F "tag v1.3.0 already exists" > /dev/null; ok_if "existing tag elsewhere fails" $?
+
+# 8: merge commit subjects and squash body bullets count
+new_repo merge-subject; c -m "chore: init"; git tag v1.0.0
+git checkout -q -b topic; c -m "wip"; git checkout -q main
+git merge -q --no-ff -m "feat: x" topic
+run; check "merge commit subject feat" true 1.1.0
+new_repo merge-plain; c -m "chore: init"; git tag v1.0.0
+git checkout -q -b topic; c -m "wip"; git checkout -q main
+git merge -q --no-ff -m "Merge branch 'topic'" topic
+run --changelog-file "$work/merge-plain.md"; check "plain merge ignored" false ""
+! grep -F "Merge branch" "$work/merge-plain.md" > /dev/null; ok_if "plain merge not in changelog" $?
+new_repo squash-bang; c -m "chore: init"; git tag v1.0.0
+c -m "chore: squash" -m "* feat!: x
+* fix: y"
+run; check "squash bullet feat!" true 2.0.0
+new_repo squash-dash; c -m "chore: init"; git tag v1.0.0
+c -m "chore: squash" -m "- fix(core): y"
+run; check "squash dash bullet fix" true 1.0.1
+
+# 9: BREAKING CHANGE only counts in the last paragraph
+new_repo footer-mid; c -m "chore: init"; git tag v1.2.3
+c -m "docs: notes" -m "BREAKING CHANGE: just an example in prose
+more text" -m "closing paragraph"
+run; check "BREAKING CHANGE outside footer" false ""
+new_repo footer-hyphen; c -m "chore: init"; git tag v1.2.3
+c -m "refactor: r" -m "details" -m "BREAKING-CHANGE: gone"
+run; check "BREAKING-CHANGE footer" true 2.0.0
+
+# 10: a huge body must not hide the footer
+new_repo huge-body; c -m "chore: init"; git tag v1.2.3
+c -m "refactor: big" -m "$(printf 'BREAKING CHANGE: x\n'; seq 1 20000)"
+run; check "huge body footer" true 2.0.0
+
+# 11: versions with leading zeros are not stable tags
+new_repo leading-zero; c -m "chore: init"; git tag v1.0.0; c -m "chore: a"; git tag v1.08.0
+c -m "feat: b"
+run; check "leading zero tag ignored" true 1.1.0
+
+# Floating major tag: only for the released major, only for its highest release
+new_repo major-tag; c -m "feat: a"; git tag v2.5.0; c -m "feat: b"; git tag v3.0.0; git tag v3.0.1-pre.1
+mt() { out="$("$root/release/major-tag.sh" "$1" 2>&1)"; }
+mt v3.0.0; [ "$out" = "v3" ]; ok_if "3.0.0 moves v3" $?
+mt v2.5.0; [ "$out" = "v2" ]; ok_if "2.5.0 moves v2, never v3" $?
+c -m "fix: c"; git tag v3.0.1
+mt v3.0.0; [ "${out#*leaving v3 alone}" != "$out" ]; ok_if "older release does not move v3 back" $?
+mt v3.0.1-pre.1; [ "${out#*not a stable}" != "$out" ]; ok_if "prerelease moves nothing" $?
+
 mode_case() { # name expected input [file-content]
   local f="$work/mode-$1.yml" got
   : > "$f.tmp"; mv "$f.tmp" "$f"

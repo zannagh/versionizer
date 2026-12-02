@@ -20,7 +20,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Pushes run the release bot, which must never be cancelled half-way.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   NUGET_SOURCE: https://nuget.pkg.github.com/zannagh/index.json
@@ -231,16 +232,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Update major version tag
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          VERSION="${TAG#v}"
-          MAJOR="${VERSION%%.*}"
-          echo "Release tag: $TAG → Major version tag: v$MAJOR"
-          git tag -f "v$MAJOR" HEAD
-          git push origin "v$MAJOR" --force
+          release_tag="$TAG"
+          major_tag="$(release/major-tag.sh "$release_tag")"
+          if [ -z "$major_tag" ]; then
+            echo "No floating tag to move for $release_tag"
+            exit 0
+          fi
+          echo "Release tag: $release_tag → floating tag: $major_tag"
+          git tag -f "$major_tag" "${release_tag}^{commit}"
+          git push origin "$major_tag" --force
 
   # ============================================================================
   # RELEASE BOT (stable releases from conventional commits, push to main)
@@ -259,22 +267,97 @@ jobs:
     name: Update Major Version Tag (release bot)
     runs-on: ubuntu-24.04
     needs: release
-    if: needs.release.outputs.released == 'true'
+    if: needs.release.outputs.released == 'true' || needs.release.outputs.head_tagged == 'true'
     permissions:
       contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Update major version tag
         env:
           TAG: ${{ needs.release.outputs.tag }}
         run: |
-          VERSION="${TAG#v}"
-          MAJOR="${VERSION%%.*}"
-          echo "Release tag: $TAG → Major version tag: v$MAJOR"
-          git tag -f "v$MAJOR" HEAD
-          git push origin "v$MAJOR" --force
+          release_tag="$TAG"
+          major_tag="$(release/major-tag.sh "$release_tag")"
+          if [ -z "$major_tag" ]; then
+            echo "No floating tag to move for $release_tag"
+            exit 0
+          fi
+          echo "Release tag: $release_tag → floating tag: $major_tag"
+          git tag -f "$major_tag" "${release_tag}^{commit}"
+          git push origin "$major_tag" --force
+
+  pack-stable:
+    name: Pack NuGet (release bot)
+    runs-on: ubuntu-24.04
+    needs: release
+    if: needs.release.outputs.released == 'true' || needs.release.outputs.head_tagged == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Pack
+        working-directory: nuget
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          dotnet pack -c Release \
+            -p:PackageVersion="$VERSION" \
+            -p:Version="$VERSION"
+
+      - name: Upload NuGet Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: versionizer-stable-${{ needs.release.outputs.version }}
+          path: nuget/bin/Release/*.nupkg
+          if-no-files-found: error
+
+  publish-stable:
+    name: Publish stable to GitHub Packages
+    runs-on: ubuntu-24.04
+    needs: [release, pack-stable]
+    if: needs.pack-stable.result == 'success'
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Download Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: versionizer-stable-${{ needs.release.outputs.version }}
+          path: packages
+
+      - name: Push to GitHub Packages
+        if: ${{ !inputs.dry_run }}
+        env:
+          NUGET_API_KEY: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dotnet nuget push packages/*.nupkg \
+            --source "$NUGET_SOURCE" \
+            --api-key "$NUGET_API_KEY" \
+            --skip-duplicate
+
+      - name: Attach package to the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" packages/*.nupkg --clobber
 
   # ============================================================================
   # PUBLISH TO GITHUB PACKAGES
@@ -331,7 +414,7 @@ jobs:
   summary:
     name: Workflow Summary
     runs-on: ubuntu-24.04
-    needs: [analyze, validate-version, pack, changelog, create-prerelease, upload-to-release, update-major-tag, release, update-major-tag-auto, publish-nuget]
+    needs: [analyze, validate-version, pack, changelog, create-prerelease, upload-to-release, update-major-tag, release, update-major-tag-auto, pack-stable, publish-stable, publish-nuget]
     if: always()
     steps:
       - name: Checkout
@@ -360,6 +443,8 @@ jobs:
             Update Major Tag=${{ needs.update-major-tag.result }}
             Release Bot=${{ needs.release.result }}
             Update Major Tag (release bot)=${{ needs.update-major-tag-auto.result }}
+            Pack NuGet (release bot)=${{ needs.pack-stable.result }}
+            Publish stable to GitHub Packages=${{ needs.publish-stable.result }}
             Publish to GitHub Packages=${{ needs.publish-nuget.result }}
           additional-sections: |
             ### NuGet Package
