@@ -1,0 +1,139 @@
+name: Release bot
+
+# Reusable workflow (v3): compute the next stable version from conventional
+# commits and, in release mode, tag it and publish a GitHub release.
+# Callers need `permissions: contents: write` on the calling job.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: 'dry-run | release | off. Empty reads `mode` from .github/versionizer.yml, else dry-run.'
+        type: string
+        required: false
+        default: ''
+      tag-prefix:
+        description: 'Prefix of release tags'
+        type: string
+        required: false
+        default: 'v'
+      runs-on:
+        description: 'Runner label'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+      versionizer-ref:
+        description: 'Ref of zannagh/versionizer providing the scripts'
+        type: string
+        required: false
+        default: 'v3'
+    outputs:
+      version:
+        description: 'Next version (or the version already on HEAD); empty if nothing is releasable'
+        value: ${{ jobs.release.outputs.version }}
+      tag:
+        description: 'Tag for that version'
+        value: ${{ jobs.release.outputs.tag }}
+      released:
+        description: 'true only if this run created the tag and release'
+        value: ${{ jobs.release.outputs.released }}
+      changelog:
+        description: 'Changelog grouped by type'
+        value: ${{ jobs.release.outputs.changelog }}
+
+jobs:
+  release:
+    name: Release bot
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
+      released: ${{ steps.publish.outputs.released || 'false' }}
+      changelog: ${{ steps.next.outputs.changelog }}
+    steps:
+      - name: Checkout caller
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Checkout release scripts
+        uses: actions/checkout@v7
+        with:
+          repository: zannagh/versionizer
+          ref: ${{ inputs.versionizer-ref }}
+          path: .versionizer
+          persist-credentials: false
+
+      - name: Resolve mode
+        id: mode
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          mode="$(.versionizer/release/read-mode.sh "$INPUT_MODE" .github/versionizer.yml)"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Release mode: $mode"
+
+      - name: Compute next version
+        id: next
+        if: steps.mode.outputs.mode != 'off'
+        env:
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          .versionizer/release/next-version.sh --prefix "$TAG_PREFIX" \
+            --changelog-file "$RUNNER_TEMP/changelog.md" | tee "$RUNNER_TEMP/next.env"
+          cat "$RUNNER_TEMP/next.env" >> "$GITHUB_OUTPUT"
+          {
+            echo "changelog<<VERSIONIZER_EOF"
+            cat "$RUNNER_TEMP/changelog.md"
+            echo "VERSIONIZER_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          RELEASABLE: ${{ steps.next.outputs.releasable }}
+          VERSION: ${{ steps.next.outputs.version }}
+          TAG: ${{ steps.next.outputs.tag }}
+          REASON: ${{ steps.next.outputs.reason }}
+        run: |
+          {
+            echo "## Release bot"
+            echo
+            echo "- Mode: \`$MODE\`"
+            if [ "$MODE" = "off" ]; then
+              echo "- Release bot is off, nothing to do."
+            elif [ "$RELEASABLE" = "true" ]; then
+              echo "- Next version: \`$VERSION\` (tag \`$TAG\`), $REASON"
+              echo
+              cat "$RUNNER_TEMP/changelog.md"
+            else
+              echo "- Nothing to release: $REASON"
+            fi
+            if [ "$MODE" = "dry-run" ]; then
+              echo
+              echo "_Dry run: nothing was changed._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        id: publish
+        if: steps.mode.outputs.mode == 'release' && steps.next.outputs.releasable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; then
+            echo "Tag $TAG already exists, releasing nothing."
+            echo "- Tag \`$TAG\` already exists, nothing released." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/changelog.md" \
+            --latest
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "- Released \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"

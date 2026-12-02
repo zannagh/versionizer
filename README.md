@@ -326,6 +326,63 @@ Sets up the .NET SDK with optional NuGet private feed authentication and GitVers
 
 ---
 
+## Release bot (v3)
+
+A reusable workflow that turns conventional commits on `main` into stable releases. It looks at **all** commits since the last stable tag (`<prefix>X.Y.Z`, prereleases are ignored):
+
+| Commit | Bump |
+|---|---|
+| `feat:` | minor |
+| `fix:`, `perf:` | patch |
+| `type!:`, `type(scope)!:` or a `BREAKING CHANGE:` footer | major (minor while the version is `0.x`) |
+| `chore`, `ci`, `docs`, `build`, `test`, `refactor`, `style` | no release |
+
+Call it from a workflow that runs on push to `main`:
+
+```yaml
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: zannagh/versionizer/.github/workflows/release.yml@v3
+
+  publish:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Publishing ${{ needs.release.outputs.version }}"
+```
+
+See `examples/release-bot-caller.yml` for a full caller.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `mode` | `mode` from `.github/versionizer.yml`, else `dry-run` | `dry-run`, `release` or `off` |
+| `tag-prefix` | `v` | Prefix of release tags |
+| `runs-on` | `ubuntu-latest` | Runner label |
+| `versionizer-ref` | `v3` | Ref of this repo that provides the scripts |
+
+| Output | Meaning |
+|---|---|
+| `version`, `tag` | The next version, or the one already on `HEAD`; empty if nothing is releasable |
+| `released` | `true` only if this run created the tag and release |
+| `changelog` | Changelog grouped into Breaking changes, Features, Fixes and Other |
+
+Modes:
+
+- `dry-run`: computes the version and changelog, writes them to the job summary, changes nothing.
+- `release`: creates the tag and a stable GitHub release with the changelog. Nothing happens if `HEAD` is already tagged or there is nothing to release.
+- `off`: does nothing and succeeds.
+
+Per-repo configuration lives in `.github/versionizer.yml`:
+
+```yaml
+mode: dry-run   # dry-run | release | off
+```
+
+The release is created with `GITHUB_TOKEN`, so it does not start `release: published` workflows. Publish in a later job that reads the outputs, as shown above. The calculator is plain bash (`release/`) and is tested by `tests/test-next-version.sh`.
+
 ## NuGet Package (Local .NET Versioning)
 
 The `Versionizer` NuGet package provides automatic GitVersion-based versioning that works in **every** .NET build environment — `dotnet build`, Visual Studio (any version), Rider, VSCode. Unlike `GitVersion.MsBuild`, it uses the CLI tool instead of a managed MSBuild task assembly, so there are no IDE compatibility issues.

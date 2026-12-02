@@ -243,6 +243,40 @@ jobs:
           git push origin "v$MAJOR" --force
 
   # ============================================================================
+  # RELEASE BOT (stable releases from conventional commits, push to main)
+  # ============================================================================
+  release:
+    name: Release Bot
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      mode: release
+      versionizer-ref: ${{ github.sha }}
+
+  update-major-tag-auto:
+    name: Update Major Version Tag (release bot)
+    runs-on: ubuntu-24.04
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Update major version tag
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          MAJOR="${VERSION%%.*}"
+          echo "Release tag: $TAG → Major version tag: v$MAJOR"
+          git tag -f "v$MAJOR" HEAD
+          git push origin "v$MAJOR" --force
+
+  # ============================================================================
   # PUBLISH TO GITHUB PACKAGES
   # ============================================================================
   publish-nuget:
@@ -297,7 +331,7 @@ jobs:
   summary:
     name: Workflow Summary
     runs-on: ubuntu-24.04
-    needs: [analyze, validate-version, pack, changelog, create-prerelease, upload-to-release, update-major-tag, publish-nuget]
+    needs: [analyze, validate-version, pack, changelog, create-prerelease, upload-to-release, update-major-tag, release, update-major-tag-auto, publish-nuget]
     if: always()
     steps:
       - name: Checkout
@@ -324,6 +358,8 @@ jobs:
             Create Prerelease=${{ needs.create-prerelease.result }}
             Upload to Release=${{ needs.upload-to-release.result }}
             Update Major Tag=${{ needs.update-major-tag.result }}
+            Release Bot=${{ needs.release.result }}
+            Update Major Tag (release bot)=${{ needs.update-major-tag-auto.result }}
             Publish to GitHub Packages=${{ needs.publish-nuget.result }}
           additional-sections: |
             ### NuGet Package
