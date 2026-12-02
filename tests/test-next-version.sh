@@ -145,7 +145,7 @@ c -m "chore: squash" -m "* feat!: x
 run; check "squash bullet feat!" true 2.0.0
 new_repo squash-dash; c -m "chore: init"; git tag v1.0.0
 c -m "chore: squash" -m "- fix(core): y"
-run; check "squash dash bullet fix" true 1.0.1
+run; check "squash dash bullet ignored" false ""
 
 # 9: BREAKING CHANGE only counts in the last paragraph
 new_repo footer-mid; c -m "chore: init"; git tag v1.2.3
@@ -165,6 +165,48 @@ run; check "huge body footer" true 2.0.0
 new_repo leading-zero; c -m "chore: init"; git tag v1.0.0; c -m "chore: a"; git tag v1.08.0
 c -m "feat: b"
 run; check "leading zero tag ignored" true 1.1.0
+
+# Footer and merge rules
+new_repo trailer-co; c -m "chore: init"; git tag v1.2.3
+c -m "feat: x" -m "BREAKING CHANGE: gone" -m "Co-authored-by: A <a@example.invalid>"
+run; check "BREAKING footer then Co-authored-by paragraph" true 2.0.0
+new_repo trailer-signed; c -m "chore: init"; git tag v1.2.3
+c -m "feat: x" -m "BREAKING CHANGE: gone" -m "Signed-off-by: A <a@example.invalid>"
+run; check "BREAKING footer then Signed-off-by paragraph" true 2.0.0
+new_repo trailer-same-par; c -m "chore: init"; git tag v1.2.3
+c -m "feat: x" -m "BREAKING CHANGE: gone
+Co-authored-by: A <a@example.invalid>"
+run; check "BREAKING and trailer in one paragraph" true 2.0.0
+new_repo trailer-dashes; c -m "chore: init"; git tag v1.2.3
+c -m "feat: x" -m "BREAKING-CHANGE: gone" -m "---------" -m "Co-authored-by: A <a@example.invalid>"
+run; check "BREAKING footer then dashes and trailers" true 2.0.0
+new_repo merge-bang; c -m "chore: init"; git tag v1.0.0
+git checkout -q -b topic; c -m "wip"; git checkout -q main
+git merge -q --no-ff -m "Merge pull request #1 from o/topic" -m "feat!: new api" topic
+run; check "merge body feat! -> major" true 2.0.0
+new_repo docs-dash; c -m "chore: init"; git tag v1.0.0
+c -m "docs: notes" -m "- feat!: example
+- WARNING!: text"
+run; check "dash bullet in docs body" false ""
+new_repo indented-bullet; c -m "chore: init"; git tag v1.0.0
+c -m "chore: squash" -m "  * feat!: indented"
+run; check "indented bullet ignored" false ""
+new_repo unknown-bullet; c -m "chore: init"; git tag v1.0.0
+c -m "chore: squash" -m "* WARNING!: text"
+run; check "unknown bullet type ignored" false ""
+
+# 5: a tagged commit behind the tip still reports head_tagged
+new_repo tagged-behind; c -m "feat: a"; git tag v1.0.0; c -m "fix: b"
+git checkout -q main~1
+run --branch-ref main
+[ "$(get head_tagged)" = "true" ] && [ "$(get tag)" = "v1.0.0" ] && [ "$(get releasable)" = "false" ]; ok_if "tagged HEAD behind tip: head_tagged" $?
+
+# 6: --latest only for the highest stable version
+new_repo latest; c -m "chore: init"; git tag v1.9.0; git tag v2.0.0-pre.1; git tag v1.2.0
+il() { out="$("$root/release/is-latest.sh" "$@" 2>&1)"; }
+il v v1.2.4; [ "$out" = "false" ]; ok_if "lower version not latest" $?
+il v v1.10.0; [ "$out" = "true" ]; ok_if "higher version is latest" $?
+il v v1.9.0; [ "$out" = "true" ]; ok_if "equal to highest is latest" $?
 
 # Floating major tag: only for the released major, only for its highest release
 new_repo major-tag; c -m "feat: a"; git tag v2.5.0; c -m "feat: b"; git tag v3.0.0; git tag v3.0.1-pre.1

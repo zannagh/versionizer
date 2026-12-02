@@ -12,6 +12,8 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=commits.sh
 . "$here/commits.sh"
+# shellcheck source=versions.sh
+. "$here/versions.sh"
 # shellcheck source=changelog.sh
 . "$here/changelog.sh"
 
@@ -27,20 +29,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-STABLE_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-
-# Stdin: tag names. Stdout: stable versions (prefix removed), newest first.
-# Prerelease tags, floating tags and versions with leading zeros are ignored.
-stable_versions() {
-  local t v
-  while read -r t; do
-    v="${t#"$prefix"}"
-    if [[ "$v" =~ $STABLE_RE ]]; then
-      echo "$v"
-    fi
-  done | sort -t. -k1,1nr -k2,2nr -k3,3nr
-}
-
 emit() {
   printf 'current_tag=%s\ncurrent_version=%s\nbump=%s\nreleasable=%s\nreason=%s\nversion=%s\ntag=%s\nhead_tagged=%s\n' \
     "$cur_tag" "$cur" "$bump" "$releasable" "$reason" "$version" "$tag" "$head_tagged"
@@ -51,6 +39,12 @@ head_tagged="false"
 
 if [ -n "$changelog_file" ]; then : > "$changelog_file"; fi
 
+head_version="$(git tag --points-at HEAD --list "${prefix}*" | stable_versions "$prefix" | sed -n 1p)"
+if [ -n "$head_version" ]; then
+  cur="$head_version"; cur_tag="${prefix}${head_version}"
+  version="$cur"; tag="$cur_tag"; head_tagged="true"
+fi
+
 if [ -n "$branch_ref" ]; then
   tip="$(git rev-parse --verify -q "${branch_ref}^{commit}")" \
     || { echo "unknown ref for --branch-ref: $branch_ref" >&2; exit 2; }
@@ -60,15 +54,12 @@ if [ -n "$branch_ref" ]; then
   fi
 fi
 
-head_version="$(git tag --points-at HEAD --list "${prefix}*" | stable_versions | sed -n 1p)"
-if [ -n "$head_version" ]; then
-  cur="$head_version"; cur_tag="${prefix}${head_version}"
-  version="$cur"; tag="$cur_tag"; head_tagged="true"
+if [ "$head_tagged" = "true" ]; then
   reason="HEAD is already tagged $cur_tag"
   emit; exit 0
 fi
 
-latest="$(git tag --merged HEAD --list "${prefix}*" | stable_versions | sed -n 1p)"
+latest="$(git tag --merged HEAD --list "${prefix}*" | stable_versions "$prefix" | sed -n 1p)"
 range="HEAD"
 if [ -n "$latest" ]; then
   cur="$latest"; cur_tag="${prefix}${latest}"; range="${cur_tag}..HEAD"

@@ -41,7 +41,7 @@ on:
         description: 'Changelog grouped by type'
         value: ${{ jobs.release.outputs.changelog }}
       head_tagged:
-        description: 'true if HEAD (the tip of the default branch) already carries the stable tag in `tag`'
+        description: 'true if HEAD already carries the stable tag in `tag`'
         value: ${{ jobs.release.outputs.head_tagged }}
 
 jobs:
@@ -52,7 +52,7 @@ jobs:
       contents: write
     # One release at a time per repository; never cancel one that is running.
     concurrency:
-      group: versionizer-release-${{ github.repository }}
+      group: versionizer-release-${{ github.repository }}-${{ inputs.tag-prefix }}
       cancel-in-progress: false
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -136,16 +136,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.next.outputs.tag }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
         run: |
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; then
             echo "::error::Tag $TAG already exists, refusing to release over it."
             echo "- Tag \`$TAG\` already exists, release failed." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          latest="$(.versionizer/release/is-latest.sh "$TAG_PREFIX" "$TAG")"
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes-file "$RUNNER_TEMP/changelog.md" \
-            --latest
+            --latest="$latest"
           echo "released=true" >> "$GITHUB_OUTPUT"
           echo "- Released \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
