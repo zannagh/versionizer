@@ -1,0 +1,79 @@
+name: Save build for reuse
+description: >
+  Last job of a pull request workflow (needs: build and all test jobs). Uploads
+  a marker artifact '<name>-<tree sha>' holding build-reuse.json (tree sha,
+  expected version, run id, passed jobs) so build-reuse/restore can skip the
+  build and tests on main and release. Optionally also uploads the build output
+  as '<name>-<tree sha>-files'. Without path it saves only the test verdict.
+
+inputs:
+  path:
+    description: >
+      Optional files or directories to upload, one per line. Build them with the
+      version from build-reuse/expected-version. Empty saves only the verdict.
+    required: false
+    default: ''
+  version:
+    description: >
+      Version main is expected to get (output of build-reuse/expected-version).
+      Restore only reuses the build if main computes the same version.
+    required: false
+    default: ''
+  needs:
+    description: toJSON(needs) of the save job, recorded in the marker
+    required: false
+    default: ''
+  name:
+    description: Artifact name prefix
+    required: false
+    default: build
+  retention-days:
+    description: Days to keep the artifact
+    required: false
+    default: '7'
+
+outputs:
+  key:
+    description: Artifact name that was uploaded, '<name>-<tree sha>'
+    value: ${{ steps.key.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute key
+      id: key
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        # Tree of the checked out commit; on pull_request this is the merge ref.
+        key="$("$ACTION_PATH/../tree-key.sh" "$NAME")"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "Saving as $key"
+
+    - name: Write marker
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        NEEDS: ${{ inputs.needs }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        "$ACTION_PATH/../write-marker.sh" "$RUNNER_TEMP/build-reuse-marker/build-reuse.json" "$NEEDS" "$VERSION"
+
+    - name: Upload marker
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.key.outputs.key }}
+        path: ${{ runner.temp }}/build-reuse-marker/build-reuse.json
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error
+
+    - name: Upload build output
+      if: inputs.path != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.key.outputs.key }}-files
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error

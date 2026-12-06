@@ -1,0 +1,150 @@
+name: Restore reused build
+description: >
+  For push-to-main and release runs (checkout with fetch-depth: 0). Computes the
+  version the release bot gives this commit, then looks for the artifact that a
+  green pull request run saved for the same tree with build-reuse/save. hit is
+  true only if the tree and the recorded version both match, so no restored
+  binary carries a version other than the one computed here. Never fails the
+  job: on a miss or an API error hit is 'false' and a notice says why.
+
+inputs:
+  path:
+    description: >
+      Optional directory to download the saved build output into. Leave empty to
+      only get the verdict. If set and the output cannot be downloaded, hit is false.
+    required: false
+    default: ''
+  name:
+    description: Artifact name prefix, same as the one given to build-reuse/save
+    required: false
+    default: build
+  accept-events:
+    description: >
+      Comma separated events the saving run may have had. Add push to also
+      reuse builds saved by a push-to-main run.
+    required: false
+    default: pull_request
+  tag-prefix:
+    description: Prefix of release tags, used to compute the version
+    required: false
+    default: v
+  token:
+    description: Token with actions read access
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  hit:
+    description: 'true if a build was found and downloaded, else false'
+    value: ${{ steps.result.outputs.hit }}
+  run-id:
+    description: Id of the workflow run the build came from (empty on a miss)
+    value: ${{ steps.result.outputs.run-id }}
+  key:
+    description: Artifact name that was looked up, '<name>-<tree sha>'
+    value: ${{ steps.find.outputs.key }}
+  version:
+    description: Version the release bot computes for this commit (empty if none)
+    value: ${{ steps.find.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find build
+      id: find
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        EVENTS: ${{ inputs.accept-events }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        API: ${{ github.api_url }}
+        PREFIX: ${{ inputs.tag-prefix }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set +e
+        sel="$ACTION_PATH/../select-artifact.sh"
+        miss() { echo "::notice title=build-reuse::No build reused: $1"; echo "hit=false" >> "$GITHUB_OUTPUT"; exit 0; }
+        api() { curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
+
+        version="$("$ACTION_PATH/../head-version.sh" "$PREFIX" 2>/dev/null)" || version=""
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        key="$("$ACTION_PATH/../tree-key.sh" "$NAME")" || miss "cannot compute the tree of HEAD (is the repository checked out?)"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+
+        artifacts="$(api -G --data-urlencode "name=$key" --data-urlencode per_page=30 "$API/repos/$REPO/actions/artifacts")" \
+          || miss "artifact lookup failed"
+        repo_id="$(api "$API/repos/$REPO" | jq -r .id)" || miss "repository lookup failed"
+        ids="$(printf '%s' "$artifacts" | "$sel" candidates "$repo_id" 2>&1)" \
+          || miss "$ids ($key)"
+
+        last="no usable run"
+        for id in $ids; do
+          run="$(api "$API/repos/$REPO/actions/runs/$id")" || { last="run lookup failed"; continue; }
+          if last="$(printf '%s' "$run" | "$sel" check-run "$REPO" "$EVENTS" 2>&1)"; then
+            echo "Found $key in run $id"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "run-id=$id" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        miss "$last ($key)"
+
+    - name: Download marker
+      id: marker
+      if: steps.find.outputs.hit == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ steps.find.outputs.key }}
+        run-id: ${{ steps.find.outputs.run-id }}
+        github-token: ${{ inputs.token }}
+        path: ${{ runner.temp }}/build-reuse-restore
+
+    - name: Check marker
+      id: check
+      if: steps.find.outputs.hit == 'true'
+      shell: bash
+      env:
+        MARKER_OUTCOME: ${{ steps.marker.outcome }}
+        VERSION: ${{ steps.find.outputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set +e
+        if [ "$MARKER_OUTCOME" != "success" ]; then
+          reason="marker download failed"
+        else
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          reason="$("$ACTION_PATH/../select-artifact.sh" check-marker "$tree" "$VERSION" < "$RUNNER_TEMP/build-reuse-restore/build-reuse.json" 2>&1)" && { echo "ok=true" >> "$GITHUB_OUTPUT"; exit 0; }
+        fi
+        echo "::notice title=build-reuse::No build reused: $reason"
+        echo "ok=false" >> "$GITHUB_OUTPUT"
+
+    - name: Download build
+      id: download
+      if: steps.check.outputs.ok == 'true' && inputs.path != ''
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ steps.find.outputs.key }}-files
+        run-id: ${{ steps.find.outputs.run-id }}
+        github-token: ${{ inputs.token }}
+        path: ${{ inputs.path }}
+
+    - name: Result
+      id: result
+      shell: bash
+      env:
+        FOUND: ${{ steps.check.outputs.ok }}
+        DOWNLOAD: ${{ steps.download.outcome }}
+        WANT_FILES: ${{ inputs.path != '' }}
+        RUN_ID: ${{ steps.find.outputs.run-id }}
+      run: |
+        if [ "$FOUND" = "true" ] && { [ "$WANT_FILES" != "true" ] || [ "$DOWNLOAD" = "success" ]; }; then
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+          echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+        else
+          [ "$FOUND" = "true" ] && echo "::notice title=build-reuse::No build reused: download failed"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          echo "run-id=" >> "$GITHUB_OUTPUT"
+        fi
