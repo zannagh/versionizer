@@ -1,2 +1,3 @@
-{"id": 111, "status": "completed", "conclusion": "success", "event": "pull_request",
+{"id": 111, "status": "completed", "conclusion": "success", "event": "pull_request", "head_branch": "feat/x",
+ "path": ".github/workflows/pr.yml",
  "head_repository": {"full_name": "someone/demo"}, "repository": {"full_name": "zannagh/demo"}}

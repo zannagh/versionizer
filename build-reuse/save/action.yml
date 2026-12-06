@@ -68,6 +68,7 @@ runs:
         path: ${{ runner.temp }}/build-reuse-marker/build-reuse.json
         retention-days: ${{ inputs.retention-days }}
         if-no-files-found: error
+        overwrite: true
 
     - name: Upload build output
       if: inputs.path != ''
@@ -77,3 +78,4 @@ runs:
         path: ${{ inputs.path }}
         retention-days: ${{ inputs.retention-days }}
         if-no-files-found: error
+        overwrite: true

@@ -3,7 +3,7 @@ description: >
   In a pull request run: the version the release bot will compute for main after
   this PR is squash-merged (base branch plus one squash commit titled like the
   PR, with the PR's commit subjects as bullets). Build with it, then pass it to
-  build-reuse/save. Needs a checkout with fetch-depth: 0.
+  build-reuse/save. Needs a checkout with fetch-depth: 0; fails if the version cannot be computed.
 
 inputs:
   base-ref:
@@ -37,9 +37,9 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         git fetch --no-tags -q origin "+refs/heads/$BASE:refs/remotes/origin/$BASE" || true
-        out="$("$ACTION_PATH/../expected-version.sh" --base "origin/$BASE" --title "$TITLE" --prefix "$PREFIX")" || {
-          echo "::notice title=build-reuse::Cannot compute the expected version (checkout needs fetch-depth: 0)"
-          echo "version=" >> "$GITHUB_OUTPUT"; exit 0; }
+        # Fails the step on error (shallow checkout, not a PR run): an empty
+        # version below always means "this merge would not release".
+        out="$("$ACTION_PATH/../expected-version.sh" --base "origin/$BASE" --title "$TITLE" --prefix "$PREFIX")"
         version="$(printf '%s\n' "$out" | sed -n 's/^version=//p')"
         echo "version=$version" >> "$GITHUB_OUTPUT"
         echo "Expected version after merge: ${version:-none}"

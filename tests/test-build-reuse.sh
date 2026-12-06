@@ -26,7 +26,11 @@ expect() { # name want-exit want-substring cmd...
 }
 
 cand() { "$sel" candidates 42 < "$fx/$1"; }
-runchk() { "$sel" check-run zannagh/demo "${2:-pull_request}" < "$fx/$1"; }
+runchk() { # fixture [events] [default-branch] [workflow]
+  "$sel" check-run zannagh/demo --events "${2:-pull_request}" ${3:+--default-branch "$3"} ${4:+--workflow "$4"} < "$fx/$1"
+}
+cand_noid() { "$sel" candidates "" < "$fx/artifacts-hit.json"; }
+filesart() { "$sel" files-artifact "$1" < "$fx/artifacts-hit.json"; }
 garbage() { echo nonsense | "$sel" candidates 42; }
 
 test_keys() {
@@ -119,9 +123,47 @@ test_versions() {
   cd "$root" || exit 1
 }
 
+test_strict() {
+  local d="$work/strict"; mkdir -p "$d"
+  # B1: a marker that records an empty version never matches a real version.
+  printf '{"tree":"T","version":""}' > "$d/empty.json"
+  printf '{"tree":"T","version":"1.1.0"}' > "$d/v.json"
+  printf '{"tree":"T"}' > "$d/none.json"
+  expect "B1: empty version vs 1.1.0" 1 "version mismatch" bash -c "'$sel' check-marker T 1.1.0 < '$d/empty.json'"
+  expect "B1: empty version vs empty" 0 "" bash -c "'$sel' check-marker T '' < '$d/empty.json'"
+  expect "B1: versioned marker vs none" 1 "version mismatch" bash -c "'$sel' check-marker T '' < '$d/v.json'"
+  expect "B1: verdict-only marker without path" 0 "" bash -c "'$sel' check-marker T 1.1.0 < '$d/none.json'"
+  expect "B1: marker without version, path set" 1 "no version" bash -c "'$sel' check-marker T 1.1.0 --require-version < '$d/none.json'"
+  expect "B1: versioned marker, path set" 0 "" bash -c "'$sel' check-marker T 1.1.0 --require-version < '$d/v.json'"
+  # write-marker records a version key only when it has a version.
+  cd "$work/key" || exit 1
+  "$root/build-reuse/write-marker.sh" "$d/w1.json" "" ""
+  "$root/build-reuse/write-marker.sh" "$d/w2.json" "" 2.0.0
+  [ "$(jq 'has("version")' "$d/w1.json")" = false ] && ok "B1: no version, no key" || bad "B1 marker key" "present"
+  [ "$(jq -r .version "$d/w2.json")" = 2.0.0 ] && ok "marker records version" || bad "marker version" "missing"
+  # B1: expected-version fails loudly outside a PR checkout.
+  new_pr_repo v7 "feat: x"
+  expect "B1: expected-version fails without PR head" 1 "not found" "$root/build-reuse/expected-version.sh" --base main --title "feat: x"
+  # S4: both uploads overwrite on re-run.
+  [ "$(grep -c 'overwrite: true' "$root/build-reuse/save/action.yml")" = 2 ] && ok "S4: uploads overwrite" || bad "S4" "overwrite missing"
+  cd "$root" || exit 1
+}
+
+test_head_branch() { # S1
+  new_pr_repo v6 "feat: add x"
+  git checkout -q main; git merge -q --ff-only pr; git commit -q --allow-empty -m "fix: later"
+  git update-ref refs/remotes/origin/main main
+  vexpect "S1: tip of default branch" "$("$root/build-reuse/head-version.sh" v main)" 1.1.0
+  git checkout -q --detach main~1
+  vexpect "S1: not the tip gives no version" "$("$root/build-reuse/head-version.sh" v main)" ""
+  cd "$root" || exit 1
+}
+
 test_keys
 test_marker
 test_versions
+test_strict
+test_head_branch
 
 expect "hit: newest candidate first" 0 "111"                 cand artifacts-hit.json
 expect "hit: run accepted"           0 ""                     runchk run-hit.json
@@ -131,7 +173,14 @@ expect "fork artifact"               1 "another repository"   cand artifacts-for
 expect "API error (candidates)"      1 "Bad credentials"      cand api-error.json
 expect "failed run"                  1 "did not succeed"      runchk run-failed.json
 expect "push-event run"              1 "event is push"        runchk run-push.json
-expect "push-event run allowed"      0 ""                     runchk run-push.json pull_request,push
+expect "push-event run allowed"      0 ""                     runchk run-push.json pull_request,push main
+expect "S2: push from feature branch" 1 "not the default branch" runchk run-push-feature.json pull_request,push main
+expect "S2: push without default branch" 1 "not the default branch" runchk run-push.json pull_request,push
+expect "S3: right workflow"          0 ""                     runchk run-hit.json pull_request "" .github/workflows/pr.yml
+expect "S3: lint workflow rejected"  1 "workflow .github/workflows/lint.yml" runchk run-lint.json pull_request "" .github/workflows/pr.yml
+expect "nit: empty repo id is an API error, not a fork" 1 "repository id missing" cand_noid
+expect "files artifact of run"       0 "2"                    filesart 111
+expect "files artifact missing"      1 "not found"            filesart 999
 expect "fork head repository"        1 "fork"                 runchk run-fork.json
 expect "API error (run)"             1 "Bad credentials"      runchk api-error.json
 expect "garbage input"               1 "not JSON"             garbage

@@ -66,6 +66,7 @@ jobs:
 #       - id: restore
 #         uses: zannagh/versionizer/build-reuse/restore@v3
 #         with:
+#           workflow: .github/workflows/pr.yml
 #           path: dist
 #       - uses: actions/upload-artifact@v7
 #         if: steps.restore.outputs.hit == 'true'

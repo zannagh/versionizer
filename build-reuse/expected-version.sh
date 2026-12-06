@@ -23,6 +23,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$base" ] && [ -n "$title" ] || { echo "usage: expected-version.sh --base REF --title TITLE [--head REF] [--prefix v]" >&2; exit 2; }
 
+git rev-parse --verify -q "$head^{commit}" >/dev/null \
+  || { echo "head ref $head not found; run this on a pull_request checkout with fetch-depth: 0" >&2; exit 1; }
 body="$(git log --reverse --no-merges --format='* %s' "$base..$head")"
 msg="$title"
 if [ -n "$body" ]; then msg="$title"$'\n\n'"$body"; fi

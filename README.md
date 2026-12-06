@@ -393,7 +393,7 @@ How it works:
 2. On `main` and on `release`, `build-reuse/restore` computes the version itself as usual and reports `hit=true` only if the tree **and** the version both match. Otherwise `hit=false` and the full build runs.
 3. On a hit, the caller skips build and tests and publishes the restored output. No binary ever carries a version other than the one `main` computed.
 
-It hits when `main` did not change between the PR's last run and the merge (same tree, same version); otherwise the full run happens. The expected version assumes GitHub's squash message: subject = PR title, body = the PR's commit subjects as `* ` bullets. A repository that merges differently (merge commits, rebase) will see misses, never wrong versions.
+It hits when `main` did not change between the PR's last run and the merge (same tree, same version); otherwise the full run happens. The expected version assumes GitHub's squash message: subject = PR title, body = the PR's commit subjects as `* ` bullets. A repository that merges differently (merge commits, rebase) will see misses, never wrong versions. A breaking change that appears only in the PR body (a `BREAKING CHANGE:` footer) is not seen by the expected version; `main` then computes a different version and the run is a safe miss.
 
 Without `path`, `save` and `restore` work as a plain test verdict: the marker alone is saved, and on a hit you skip only the tests and still build and pack with `main`'s own version.
 
@@ -437,6 +437,7 @@ restore:
     - id: restore
       uses: zannagh/versionizer/build-reuse/restore@v3
       with:
+        workflow: .github/workflows/pr.yml
         path: dist
     - uses: actions/upload-artifact@v7   # hand the restored output to later jobs
       if: steps.restore.outputs.hit == 'true'
@@ -464,7 +465,7 @@ For `pull_request` runs, with a checkout using `fetch-depth: 0`. Creates, in a t
 | `title` | PR title | Subject of the squash commit |
 | `tag-prefix` | `v` | Prefix of release tags |
 
-Output `version`: empty if the merge would not release.
+Output `version`: empty if the merge would not release. The step fails if the version cannot be computed (shallow checkout, not a PR run), so a failed computation never ends up as an unversioned build in the cache.
 
 ### `build-reuse/save`
 
@@ -486,10 +487,11 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, wit
 
 | Input | Default | Meaning |
 |---|---|---|
-| `path` | empty | Optional directory to download the saved output into. If set and the download fails, `hit` is `false` |
+| `workflow` | required | Path of the PR workflow file that runs `save`, e.g. `.github/workflows/pr.yml`. Only runs of that workflow count, so a workflow with fewer tests cannot stand in for it |
+| `path` | empty | Optional directory to download the saved output into. If set, the saved build must record a version. If the marker or output cannot be downloaded, the next candidate is tried |
 | `name` | `build` | Same prefix as in `save` |
 | `tag-prefix` | `v` | Prefix of release tags, to compute the version |
-| `accept-events` | `pull_request` | Comma separated events the saving run may have had |
+| `accept-events` | `pull_request` | Comma separated events the saving run may have had. A `push` run only counts when it ran on the default branch |
 | `token` | `github.token` | Token with `actions: read` |
 
 | Output | Meaning |
@@ -498,6 +500,8 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, wit
 | `run-id` | Run the build came from; empty on a miss |
 | `version` | Version computed for this commit; empty if not releasable |
 | `key` | The looked-up artifact name |
+
+The checks per candidate run (newest first, at most 5): successful run of the given workflow, allowed event, head repository is this repository, marker tree and version match (a marker that records a version must equal the one computed here exactly), and the output downloads. The version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
 
 It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build.
 
