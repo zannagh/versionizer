@@ -10,7 +10,8 @@ inputs:
   path:
     description: >
       Optional files or directories to upload, one per line. Build them with the
-      version given as the version input. Empty saves only the verdict.
+      version given as the version input. Empty, or an empty version, saves only
+      the verdict.
     required: false
     default: ''
   version:
@@ -71,8 +72,14 @@ runs:
         if-no-files-found: error
         overwrite: true
 
+    - name: Skip output without a version
+      if: inputs.path != '' && inputs.version == ''
+      shell: bash
+      run: |
+        echo "::warning title=build-reuse::No version given, so no build output is saved, only the test verdict."
+
     - name: Upload build output
-      if: inputs.path != ''
+      if: inputs.path != '' && inputs.version != ''
       uses: actions/upload-artifact@v7
       with:
         name: ${{ steps.key.outputs.key }}-files

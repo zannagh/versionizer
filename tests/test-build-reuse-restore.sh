@@ -20,6 +20,7 @@ cat > "$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 # Fake curl: serves files from $STUB by URL shape; unknown -> exit 22 like curl -f.
 out=""; name=""; url=""
+echo "$*" >> "$STUB/requests"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -32,6 +33,8 @@ case "$url" in
   */actions/artifacts) src="$STUB/list-$name.json" ;;
   */actions/artifacts/*/zip) id="${url%/zip}"; src="$STUB/zip-${id##*/}.zip" ;;
   */actions/runs/*) src="$STUB/run-${url##*/}.json" ;;
+  */pulls) src="$STUB/pulls.json" ;;
+  */issues/*/events) id="${url%/events}"; src="$STUB/events-${id##*/}.json" ;;
   */repos/*/*) src="$STUB/repo.json" ;;
   *) exit 22 ;;
 esac
@@ -75,10 +78,16 @@ files_zip() { # dest
   local d; d="$(mktemp -d)"; mkdir "$d/dist"; echo built > "$d/dist/app.txt"; (cd "$d" && zip -q -r f.zip dist); cp "$d/f.zip" "$1"
 }
 
+pull_json() { # number base
+  printf '{"number":%s,"base":{"ref":"%s"},"head":{"ref":"feat/x","repo":{"full_name":"zannagh/demo"}}}' "$1" "$2"
+}
+
 # new_stub NAME: API with run 200 (pr.yml, older) and run 201 (lint.yml, newer).
 new_stub() {
   STUB="$work/$1"; mkdir -p "$STUB"; export STUB
   echo '{"id":42}' > "$STUB/repo.json"
+  printf '[%s]' "$(pull_json 7 main)" > "$STUB/pulls.json"
+  echo '[{"event":"merged"}]' > "$STUB/events-7.json"
   run_json .github/workflows/pr.yml > "$STUB/run-200.json"
   run_json .github/workflows/lint.yml > "$STUB/run-201.json"
   printf '{"artifacts":[%s,%s]}' "$(artifact 11 201 2026-12-02T00:00:00Z)" "$(artifact 10 200 2026-12-01T00:00:00Z)" > "$STUB/list-$key.json"
@@ -130,6 +139,7 @@ new_stub mismatch
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\",\"version\":\"1.2.0\"}"
 restore x
 want "version mismatch: miss" hit false
+want "version mismatch: no verdict" tests-passed false
 want "no matched-version on a miss" matched-version ""
 
 new_stub caller
@@ -178,6 +188,7 @@ new_stub noversion
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\"}"
 restore x "$work/noversion-dest"
 want "B1: marker without version and path set: miss" hit false
+want "verdict-only marker, path set: tests passed" tests-passed true
 restore x
 want "B1: marker without version, verdict only: hit" hit true
 
@@ -185,6 +196,29 @@ new_stub emptyver
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\",\"version\":\"\"}"
 restore x
 want "B1: marker with empty version vs 1.1.0: miss" hit false
+
+# base_case NAME REASON: after changing the stubbed pull requests, restore misses.
+base_case() {
+  restore x
+  want "base ($1): miss" hit false
+  want "base ($1): tests not skipped" tests-passed false
+  [[ "$log" == *"Rejected run 200: "*"$2"* ]] && ok "base ($1): notice" || bad "base ($1) notice" "$log"
+}
+new_stub base-other; printf '[%s]' "$(pull_json 7 evil)" > "$STUB/pulls.json"
+base_case other "into another branch"
+new_stub base-second; printf '[%s,%s]' "$(pull_json 7 main)" "$(pull_json 8 evil)" > "$STUB/pulls.json"
+base_case second-pr "#8 into evil"
+new_stub base-none; echo '[]' > "$STUB/pulls.json"
+base_case none "no pull request"
+new_stub base-api; echo '{"message":"Not Found"}' > "$STUB/pulls.json"
+base_case api-error "Not Found"
+new_stub base-moved; echo '[{"event":"base_ref_changed"}]' > "$STUB/events-7.json"
+base_case retargeted "was changed"
+new_stub base-ok
+restore x
+want "base: default branch PR hits" hit true
+want "base: hit means tests passed" tests-passed true
+grep -q 'head=zannagh:feat/x .*state=all' "$STUB/requests" && ok "base: looks up all PRs of the branch" || bad "base query" "$(cat "$STUB/requests")"
 
 new_stub noid
 echo '{}' > "$STUB/repo.json"

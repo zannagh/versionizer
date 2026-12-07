@@ -36,6 +36,7 @@ jobs:
       - id: expected
         uses: zannagh/versionizer/build-reuse/expected-version@v3
       - name: Build again with the version main will get
+        if: steps.expected.outputs.version != ''   # else only the verdict is saved
         run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist
       - uses: zannagh/versionizer/build-reuse/save@v3
         with:
@@ -59,9 +60,11 @@ jobs:
 #     permissions:
 #       contents: read
 #       actions: read              # needed to look up the PR run
+#       pull-requests: read        # needed to check the PR's base branch
 #     outputs:
 #       hit: ${{ steps.restore.outputs.hit }}
 #       version: ${{ steps.restore.outputs.version }}
+#       tests-passed: ${{ steps.restore.outputs.tests-passed }}
 #     steps:
 #       - uses: actions/checkout@v7
 #         with:
@@ -87,6 +90,7 @@ jobs:
 #           fetch-depth: 0
 #       - run: ./build.sh --version "${{ needs.restore.outputs.version }}" --out dist
 #       - run: ./test.sh
+#         if: needs.restore.outputs.tests-passed != 'true'
 #       - uses: actions/upload-artifact@v7
 #         with:
 #           name: dist

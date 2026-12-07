@@ -395,6 +395,8 @@ Pick one of three modes, depending on where your version comes from:
 | Caller versions | `path`, `version` you computed | `path`, `version` you computed | You version the code yourself and the PR run can know `main`'s version in advance |
 | Verdict only | neither `path` nor `version` | neither `path` nor `version` | Everything else: skip only the tests, still build and pack on `main` |
 
+`save` uploads build output only together with a `version`. When `restore` finds a trusted green run for the tree but no output it can use, `hit` is `false` and `tests-passed` is `true`: build, but skip the tests.
+
 **Caller versions** hit only when the version computed during the PR equals the one computed on `main`. Counter-based schemes, such as GitVersion prerelease counters, usually give a different version after the merge and will miss almost every time; use verdict only there.
 
 How it works with release-bot versions:
@@ -437,7 +439,8 @@ save:
         fetch-depth: 0
     - id: expected
       uses: zannagh/versionizer/build-reuse/expected-version@v3
-    - run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist   # second build, same runner
+    - if: steps.expected.outputs.version != ''
+      run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist   # second build, same runner
     - uses: zannagh/versionizer/build-reuse/save@v3
       with:
         path: dist
@@ -450,8 +453,10 @@ restore:
   permissions:
     actions: read
     contents: read
+    pull-requests: read
   outputs:
     hit: ${{ steps.restore.outputs.hit }}
+    tests-passed: ${{ steps.restore.outputs.tests-passed }}
     version: ${{ steps.restore.outputs.version }}
   steps:
     - uses: actions/checkout@v7
@@ -469,7 +474,7 @@ restore:
         path: dist
 build:
   needs: restore
-  if: needs.restore.outputs.hit != 'true'      # tests the same way
+  if: needs.restore.outputs.hit != 'true'      # skip its test steps if tests-passed is 'true'
 publish:
   needs: [restore, build]
   if: ${{ !cancelled() && !failure() }}
@@ -488,7 +493,7 @@ For `pull_request` runs, with a checkout using `fetch-depth: 0`. Creates, in a t
 | `title` | PR title | Subject of the squash commit |
 | `tag-prefix` | `v` | Prefix of release tags |
 
-Output `version`: empty if the merge would not release. The step fails if the version cannot be computed: shallow checkout, not a PR run, or a PR title that is not a conventional commit while no commit makes the merge releasable. So a failed computation never ends up as an unversioned build in the cache. If your titles are not conventional commits, do not use this action; use caller versions or verdict only.
+Output `version`: empty if the merge would not release, or if no version can be computed: shallow checkout, not a PR run, or a PR title that is not a conventional commit while no commit makes the merge releasable. The latter cases log a warning; the step never turns the pull request red. Run your versioned build only when `version` is not empty. `save` then records just the test verdict, so `main` builds again and can skip the tests.
 
 ### `build-reuse/save`
 
@@ -497,7 +502,7 @@ Use it as the last PR job (`needs:` the build and all test jobs).
 | Input | Default | Meaning |
 |---|---|---|
 | `path` | empty | Optional build output, one path per line, uploaded as `<name>-<tree sha>-files`. Empty saves only the verdict |
-| `version` | empty | The version the output was built with (your own, or from `expected-version`), recorded in the marker. Empty records none (verdict only) |
+| `version` | empty | The version the output was built with (your own, or from `expected-version`), recorded in the marker. Empty records none and uploads no output (verdict only) |
 | `needs` | empty | `${{ toJSON(needs) }}`; the passed jobs are recorded in the marker |
 | `name` | `build` | Artifact name prefix |
 | `retention-days` | `7` | Days to keep the artifacts |
@@ -506,7 +511,7 @@ Output: `key`.
 
 ### `build-reuse/restore`
 
-Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, with `permissions: actions: read`. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
+Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, with `permissions: actions: read, contents: read, pull-requests: read`. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -516,17 +521,18 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, wit
 | `name` | `build` | Same prefix as in `save` |
 | `tag-prefix` | `v` | Prefix of release tags, to compute the version |
 | `accept-events` | `pull_request` | Comma separated events the saving run may have had. A `push` run only counts when it ran on the default branch |
-| `token` | `github.token` | Token with `actions: read` |
+| `token` | `github.token` | Token with `actions: read` and `pull-requests: read` |
 
 | Output | Meaning |
 |---|---|
 | `hit` | `true` if the tree and version match (and the output was downloaded, if `path` is set) |
+| `tests-passed` | `true` on a hit, and when a trusted green run exists for this tree but saved no usable output |
 | `run-id` | Run the build came from; empty on a miss |
 | `version` | What the saved version was compared against: the `version` input, else the release bot's version for this commit (empty if not releasable). If you version the code yourself, do not build with the release bot's value |
 | `matched-version` | Version recorded by the reused run; set only on a hit, empty for a verdict-only save |
 | `key` | The looked-up artifact name |
 
-The checks per candidate run (newest first, at most 5): successful run of the given workflow, allowed event, head repository is this repository, head commit check, marker tree and version match (a recorded version must be equal exactly), and the output downloads. Without a `version` input, the version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
+The checks per candidate run (newest first, at most 5): successful run of the given workflow, allowed event, head repository is this repository, base branch and head commit checks, marker tree and version match (a recorded version must be equal exactly), and the output downloads. Without a `version` input, the version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
 
 **Head commit check.** A pull request runs its own copy of the workflow file, so it could upload a marker named after somebody else's code. `restore` therefore takes the commit the saving run ran for (`head_sha`) and fetches it from `origin`. For a pull request run, `git merge-tree --write-tree HEAD^1 <head_sha>` must give exactly the tree of `HEAD`; for a `push` run, the tree of `head_sha` must be the tree of `HEAD`. A candidate that cannot be fetched, conflicts or differs is rejected with a notice and the next one is tried. This needs:
 
@@ -534,7 +540,7 @@ The checks per candidate run (newest first, at most 5): successful run of the gi
 - credentials for `git fetch` (the checkout default `persist-credentials: true`),
 - git 2.38 or newer.
 
-The check ties the head commit to the code, not to the base branch the pull request targeted. Someone with write access who changes the PR workflow on another branch and opens a pull request into that branch is not stopped by it.
+**Base branch check.** A pull request into some other branch runs the workflow as merged with that branch, which may have been changed there. So a `pull_request` run counts only if there is a pull request from its head branch and every pull request ever opened from that branch name targets the default branch. A pull request whose base was changed at some point is rejected too. Stacked pull requests and reused branch names can therefore miss; they then build as usual. GitHub no longer lists the pull request on a run once it is merged, so `restore` asks the pull request API.
 
 It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build.
 

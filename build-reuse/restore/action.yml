@@ -43,7 +43,7 @@ inputs:
     required: false
     default: v
   token:
-    description: Token with actions read access
+    description: Token with actions and pull-requests read access
     required: false
     default: ${{ github.token }}
 
@@ -51,6 +51,11 @@ outputs:
   hit:
     description: 'true if a build was found and downloaded, else false'
     value: ${{ steps.restore.outputs.hit }}
+  tests-passed:
+    description: >
+      'true' if a trusted green run exists for this tree, even when hit is false
+      because it saved no usable output: skip the tests, but build.
+    value: ${{ steps.restore.outputs.tests-passed }}
   run-id:
     description: Id of the workflow run the build came from (empty on a miss)
     value: ${{ steps.restore.outputs.run-id }}
