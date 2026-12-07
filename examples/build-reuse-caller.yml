@@ -26,7 +26,9 @@ jobs:
       - run: ./test.sh
 
   save:
-    # Last job: only runs when the build and every test job passed.
+    # Only runs when everything in needs passed. restore asks for this job's
+    # success only, so list every job that should gate reuse; a merge does not
+    # have to wait for other (optional) jobs.
     needs: [build, unit-tests]
     runs-on: ubuntu-latest
     permissions:

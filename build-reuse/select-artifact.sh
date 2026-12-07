@@ -11,12 +11,21 @@
 #     artifact that RUN_ID produced.
 #
 #   select-artifact.sh check-run REPO [--events E] [--workflow W] [--default-branch B]
+#                      [--any-conclusion]
 #     stdin: response of GET /repos/{repo}/actions/runs/{id}
-#     Accepts only a successful run of an allowed event (comma separated,
+#     Accepts only a successful run (any with --any-conclusion) of an allowed event (comma separated,
 #     default pull_request) whose head repository is REPO (owner/name). With
 #     --workflow, the run must come from that workflow file. A push run must
 #     come from --default-branch (required when push is allowed). Pull requests
 #     the run still lists must target --default-branch.
+#
+#   select-artifact.sh check-conclusion
+#     stdin: the same run. It must have concluded success.
+#
+#   select-artifact.sh check-job JOB_ID NAME
+#     stdin: array of the jobs of the run's latest attempt. The job with JOB_ID
+#     or, if none has it (empty, or a re-run), every job named exactly NAME
+#     must have concluded success.
 #
 #   select-artifact.sh check-pulls DEFAULT_BRANCH [--allow-empty]
 #     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls, or (with
@@ -73,26 +82,45 @@ files_artifact() {
   printf '%s\n' "$id"
 }
 
+check_conclusion() {
+  local conclusion
+  conclusion="$(jq -r '.conclusion // "none"')"
+  [ "$conclusion" = "success" ] || die "run did not succeed (conclusion: $conclusion)"
+}
+
+check_job() {
+  local input found state
+  input="$(cat)"
+  found="$(printf '%s' "$input" | jq -c --arg id "$1" --arg name "$2" '
+    [.[] | select($id != "" and (.id | tostring) == $id)] as $byid
+    | if ($byid | length) > 0 then $byid else [.[] | select(.name == $name)] end' 2>/dev/null)" \
+    || die "unexpected API response for the jobs"
+  [ "$(printf '%s' "$found" | jq length)" -gt 0 ] || die "save job '$2' not found in the run"
+  state="$(printf '%s' "$found" | jq -r \
+    '[.[] | select(.conclusion != "success") | .conclusion // .status // "unknown"][0] // empty')"
+  [ -z "$state" ] || die "save job '$2' did not succeed ($state)"
+}
+
 check_run() {
-  local repo="$1" events="pull_request" workflow="" default_branch="" input
+  local repo="$1" events="pull_request" workflow="" default_branch="" any="" input
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --events) events="$2"; shift 2 ;;
       --workflow) workflow="$2"; shift 2 ;;
       --default-branch) default_branch="$2"; shift 2 ;;
+      --any-conclusion) any=1; shift ;;
       *) die "unknown argument: $1" ;;
     esac
   done
   input="$(cat)"
   printf '%s' "$input" | jq -e 'has("conclusion") and has("event")' >/dev/null 2>&1 || die "$(api_error "$input")"
-  local conclusion event head path branch
-  conclusion="$(printf '%s' "$input" | jq -r '.conclusion // "none"')"
+  local event head path branch
   event="$(printf '%s' "$input" | jq -r '.event')"
   head="$(printf '%s' "$input" | jq -r '.head_repository.full_name // ""')"
   path="$(printf '%s' "$input" | jq -r '.path // ""')"
   branch="$(printf '%s' "$input" | jq -r '.head_branch // ""')"
-  [ "$conclusion" = "success" ] || die "run did not succeed (conclusion: $conclusion)"
+  [ -n "$any" ] || printf '%s' "$input" | check_conclusion || exit 1
   case ",$events," in
     *",$event,"*) ;;
     *) die "run event is $event, expected $events" ;;
@@ -159,9 +187,11 @@ case "${1:-}" in
   candidates) shift; candidates "$@" ;;
   files-artifact) shift; [ $# -ge 1 ] || die "usage: files-artifact RUN_ID"; files_artifact "$@" ;;
   check-run) shift; [ $# -ge 1 ] || die "usage: check-run REPO [options]"; check_run "$@" ;;
+  check-conclusion) check_conclusion ;;
+  check-job) shift; [ $# -ge 2 ] || die "usage: check-job JOB_ID NAME"; check_job "$@" ;;
   check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH [--allow-empty]"; check_pulls "$@" ;;
   check-tree) shift; [ $# -ge 1 ] || die "usage: check-tree TREE"; check_tree "$@" ;;
   check-events) check_events ;;
   check-marker) shift; [ $# -ge 1 ] || die "usage: check-marker TREE VERSION"; check_marker "$@" ;;
-  *) die "usage: select-artifact.sh candidates|files-artifact|check-run|check-pulls|check-events|check-tree|check-marker ..." ;;
+  *) die "usage: select-artifact.sh candidates|files-artifact|check-run|check-conclusion|check-job|check-pulls|check-events|check-tree|check-marker ..." ;;
 esac
