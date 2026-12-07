@@ -33,7 +33,8 @@ case "$url" in
   */actions/artifacts) src="$STUB/list-$name.json" ;;
   */actions/artifacts/*/zip) id="${url%/zip}"; src="$STUB/zip-${id##*/}.zip" ;;
   */actions/runs/*) src="$STUB/run-${url##*/}.json" ;;
-  */pulls) src="$STUB/pulls.json" ;;
+  */commits/*/pulls) src="$STUB/pulls.json" ;;
+  */pulls) src="$STUB/branch-pulls.json" ;;
   */issues/*/events) id="${url%/events}"; src="$STUB/events-${id##*/}.json" ;;
   */repos/*/*) src="$STUB/repo.json" ;;
   *) exit 22 ;;
@@ -86,6 +87,7 @@ new_stub() {
   STUB="$work/$1"; mkdir -p "$STUB"; export STUB
   echo '{"id":42}' > "$STUB/repo.json"
   cp "$fx/pulls-default.json" "$STUB/pulls.json"
+  cp "$fx/pulls-default.json" "$STUB/branch-pulls.json"
   echo '[{"event":"merged"}]' > "$STUB/events-7.json"
   run_json .github/workflows/pr.yml > "$STUB/run-200.json"
   run_json .github/workflows/lint.yml > "$STUB/run-201.json"
@@ -165,7 +167,7 @@ head_case() {
 head_case other-code "$other_head" "does not give the tree"
 head_case conflict "$conflict_head" "does not merge cleanly"
 head_case unfetchable 0123456789012345678901234567890123456789 "cannot fetch"
-head_case no-sha "" "head commit or default branch unknown"
+head_case no-sha "" "head commit, head branch or default branch unknown"
 
 new_stub forged-first; dest="$work/forged-dest"
 printf '{"artifacts":[%s,%s]}' "$(artifact 12 202 2026-12-03T00:00:00Z)" "$(artifact 10 200 2026-12-01T00:00:00Z)" > "$STUB/list-$key.json"
@@ -220,6 +222,19 @@ base_case forbidden-events "pull-requests: read"
 [[ "$log" == *"::warning"* ]] && ok "403 on events: warns" || bad "403 events warning" "$log"
 new_stub base-moved; echo '[{"event":"base_ref_changed"}]' > "$STUB/events-7.json"
 base_case retargeted "was changed"
+new_stub branch-side; cp "$fx/pulls-mixed.json" "$STUB/branch-pulls.json" # commit list is clean
+base_case side-branch "#8 into evil"
+new_stub branch-moved # a closed PR of the branch that was retargeted to main
+printf '[{"number":9,"base":{"ref":"main"}}]' > "$STUB/branch-pulls.json"
+echo '[{"event":"base_ref_changed"}]' > "$STUB/events-9.json"
+base_case branch-retargeted "#9: its base branch was changed"
+new_stub branch-api; echo '{"message":"Not Found"}' > "$STUB/branch-pulls.json"
+base_case branch-api-error "Not Found"
+new_stub branch-403; touch "$STUB/branch-pulls.json.403"
+base_case branch-forbidden "pull-requests: read"
+new_stub branch-none; cp "$fx/pulls-empty.json" "$STUB/branch-pulls.json"
+restore x
+want "branch: no PR under that name still hits via the commit" hit true
 new_stub base-ok
 restore x
 want "base: default branch PR hits" hit true
@@ -228,6 +243,7 @@ new_stub othertree; marker_zip "$STUB/zip-10.zip" '{"tree":"0000","version":"1.1
 restore x
 want "other tree in marker: tests not skipped" tests-passed false
 grep -q "/commits/$pr_head/pulls" "$STUB/requests" && ok "base: looks up the PRs of the head commit" || bad "base query" "$(cat "$STUB/requests")"
+grep -q 'head=zannagh:feat/x .*state=all' "$STUB/requests" && ok "base: and all PRs of the head branch" || bad "branch query" "$(cat "$STUB/requests")"
 
 new_stub noid
 echo '{}' > "$STUB/repo.json"

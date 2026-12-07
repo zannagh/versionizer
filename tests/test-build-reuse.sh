@@ -213,6 +213,9 @@ expect "base: only into default"     0 "7"                    pulls pulls-defaul
 expect "base: empty list"            1 "no pull request"      pulls pulls-empty.json
 expect "base: non-default base"      1 "#8 into evil"         pulls pulls-other-base.json
 expect "base: mixed bases"           1 "#8 into evil"         pulls pulls-mixed.json
+named() { "$sel" check-pulls main --allow-empty < "$fx/$1"; }
+expect "branch: empty list is fine"  0 ""                     named pulls-empty.json
+expect "branch: non-default base"    1 "#8 into evil"         named pulls-mixed.json
 expect "base: run lists default"     0 ""                     runprs main
 expect "base: run lists another"     1 "another branch"       runprs evil
 expect "base: unchanged"             0 "1"                    events merged

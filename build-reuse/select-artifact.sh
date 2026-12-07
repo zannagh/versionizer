@@ -18,10 +18,11 @@
 #     come from --default-branch (required when push is allowed). Pull requests
 #     the run still lists must target --default-branch.
 #
-#   select-artifact.sh check-pulls DEFAULT_BRANCH
-#     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls
-#     There must be a pull request for the commit and every one must target
-#     DEFAULT_BRANCH. stdout: their numbers.
+#   select-artifact.sh check-pulls DEFAULT_BRANCH [--allow-empty]
+#     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls, or (with
+#     --allow-empty) of GET /repos/{repo}/pulls?head=owner:branch&state=all
+#     Every listed pull request must target DEFAULT_BRANCH; without
+#     --allow-empty there must be one. stdout: their numbers.
 #
 #   select-artifact.sh check-events
 #     stdin: response of GET /repos/{repo}/issues/{number}/events (one page)
@@ -111,14 +112,15 @@ check_run() {
 }
 
 check_pulls() {
-  local default="$1" input other
+  local default="$1" empty="${2:-}" input other
   input="$(cat)"
   printf '%s' "$input" | jq -e 'type == "array"' >/dev/null 2>&1 || die "$(api_error "$input")"
-  [ "$(printf '%s' "$input" | jq length)" -gt 0 ] || die "no pull request found for the head commit"
-  [ "$(printf '%s' "$input" | jq length)" -lt 100 ] || die "too many pull requests for the head commit to check"
+  [ "$empty" = --allow-empty ] || [ "$(printf '%s' "$input" | jq length)" -gt 0 ] \
+    || die "no pull request found for the head commit"
+  [ "$(printf '%s' "$input" | jq length)" -lt 100 ] || die "too many pull requests to check"
   other="$(printf '%s' "$input" | jq -r --arg d "$default" \
     '[.[] | select(.base.ref != $d) | "#\(.number) into \(.base.ref)"] | join(", ")')"
-  [ -z "$other" ] || die "head commit has a pull request into another branch than $default: $other"
+  [ -z "$other" ] || die "pull request into another branch than $default: $other"
   printf '%s' "$input" | jq -r '.[].number'
 }
 
@@ -157,7 +159,7 @@ case "${1:-}" in
   candidates) shift; candidates "$@" ;;
   files-artifact) shift; [ $# -ge 1 ] || die "usage: files-artifact RUN_ID"; files_artifact "$@" ;;
   check-run) shift; [ $# -ge 1 ] || die "usage: check-run REPO [options]"; check_run "$@" ;;
-  check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH"; check_pulls "$@" ;;
+  check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH [--allow-empty]"; check_pulls "$@" ;;
   check-tree) shift; [ $# -ge 1 ] || die "usage: check-tree TREE"; check_tree "$@" ;;
   check-events) check_events ;;
   check-marker) shift; [ $# -ge 1 ] || die "usage: check-marker TREE VERSION"; check_marker "$@" ;;
