@@ -1,8 +1,9 @@
 name: Restore reused build
 description: >
   For push-to-main and release runs (checkout with fetch-depth: 0). Looks for
-  the artifact that a green pull request run saved for the same tree with
-  build-reuse/save. hit is true only if the saving run's head commit leads to
+  the artifact that a pull request run saved for the same tree with
+  build-reuse/save. The job that ran save must have succeeded; the rest of the
+  run may still be running or have failed. hit is true only if the saving run's head commit leads to
   this tree and the recorded version (if any) equals the version input or,
   without it, the version the release bot gives this commit. Never fails the
   job: on a miss or an API error hit is 'false' and a notice says why.
@@ -61,7 +62,7 @@ outputs:
     value: ${{ steps.restore.outputs.hit }}
   tests-passed:
     description: >
-      'true' if a trusted green run exists for this tree, even when hit is false
+      'true' if a trusted green save exists for this tree, even when hit is false
       because its version differs or it saved no usable output: skip the tests,
       but build.
     value: ${{ steps.restore.outputs.tests-passed }}

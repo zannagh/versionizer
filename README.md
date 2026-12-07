@@ -385,7 +385,9 @@ The release is created with `GITHUB_TOKEN`, so it does not start `release: publi
 
 ## Reuse PR builds
 
-`build-reuse/*` lets push-to-main and release runs skip the build and the tests when the green PR run already did both for the very same code **and** the very same version.
+`build-reuse/*` lets push-to-main and release runs skip the build and the tests when the PR run already did both successfully for the very same code **and** the very same version.
+
+**Merges need not wait for optional jobs, only for the `save` job.** `restore` requires the job that ran `build-reuse/save` to have succeeded; the rest of the run may still be running, or may have failed or been cancelled. So `save` must `needs:` every job whose result should gate reuse, and must not run when one of them failed (no `if: always()` or `!cancelled()` on it).
 
 Pick one of three modes, depending on where your version comes from:
 
@@ -395,7 +397,7 @@ Pick one of three modes, depending on where your version comes from:
 | Caller versions | `path`, `version` you computed | `path`, `version` you computed | You version the code yourself and the PR run can know `main`'s version in advance |
 | Verdict only | neither `path` nor `version` | neither `path` nor `version` | Everything else: skip only the tests, still build and pack on `main` |
 
-`save` uploads build output only together with a `version`. When `restore` finds a trusted green run for the tree but its version differs or there is no output it can use, `hit` is `false` and `tests-passed` is `true`: build, but skip the tests.
+`save` uploads build output only together with a `version`. When `restore` finds a trusted green save for the tree but its version differs or there is no output it can use, `hit` is `false` and `tests-passed` is `true`: build, but skip the tests.
 
 **Caller versions** hit only when the version computed during the PR equals the one computed on `main`. Counter-based schemes, such as GitVersion prerelease counters, usually give a different version after the merge and will miss almost every time; use verdict only there.
 
@@ -520,7 +522,9 @@ Output `version`: empty if the merge would not release, or if no version can be 
 
 ### `build-reuse/save`
 
-Use it as the last PR job (`needs:` the build and all test jobs).
+Use it as the last of the gating PR jobs: `needs:` the build and every test job whose result should gate reuse. Jobs it does not need do not matter to `restore`.
+
+The marker records the job: its key (`GITHUB_JOB`), numeric id and the name the jobs API shows. `restore` finds it by id or, if a re-run gave it a new one, by that exact name, so every matrix leg (`save (linux)`) and reusable workflow job (`caller / save`) is a job of its own, and a renamed job does not match. If `save` cannot look the name up (no `actions: read`), `restore` has only the id and the job key: a job with its own name, a matrix or a calling workflow then misses after a re-run.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -529,13 +533,13 @@ Use it as the last PR job (`needs:` the build and all test jobs).
 | `needs` | empty | `${{ toJSON(needs) }}`; the passed jobs are recorded in the marker |
 | `name` | `build` | Artifact name prefix |
 | `retention-days` | `3` | Days to keep the artifacts |
-| `token` | `github.token` | Token with `actions: write`, to delete superseded artifacts (see Storage) |
+| `token` | `github.token` | Token with `actions: write`, to look up this job (read is enough for that) and delete superseded artifacts (see Storage) |
 
 Output: `key`.
 
 ### `build-reuse/restore`
 
-Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **Required job permissions: `actions: read` and `pull-requests: read`** (plus `contents: read` for the checkout; `actions: write` to delete the used artifacts, see Storage). Without `actions: read` no saved run can be looked up; without `pull-requests: read` no pull request build is accepted, and a warning says so. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
+Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **Required job permissions: `actions: read` and `pull-requests: read`** (plus `contents: read` for the checkout; `actions: write` to delete the used artifacts, see Storage). Without `actions: read` no saved run can be looked up; without `pull-requests: read` no pull request build is accepted, and a warning says so. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run was a `pull_request` run, the job that ran `save` concluded `success` (below), and the run's head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -551,13 +555,15 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **R
 | Output | Meaning |
 |---|---|
 | `hit` | `true` if the tree and version match (and the output was downloaded, if `path` is set) |
-| `tests-passed` | `true` on a hit, and when a trusted green run exists for this tree but its version differs or it saved no usable output |
+| `tests-passed` | `true` on a hit, and when a trusted green save exists for this tree but its version differs or it saved no usable output |
 | `run-id` | Run the build came from; empty on a miss |
 | `version` | What the saved version was compared against: the `version` input, else the release bot's version for this commit (empty if not releasable). If you version the code yourself, do not build with the release bot's value |
 | `matched-version` | Version recorded by the reused run; set only on a hit, empty for a verdict-only save |
 | `key` | The looked-up artifact name |
 
-The checks per candidate run (newest first, at most 5): successful run of the given workflow, allowed event, head repository is this repository, base branch and head commit checks, marker tree and version match (a recorded version must be equal exactly), and the output downloads. Without a `version` input, the version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
+The checks per candidate run (newest first, at most 5): run of the given workflow with a successful save job, allowed event, head repository is this repository, base branch and head commit checks, marker tree and version match (a recorded version must be equal exactly), and the output downloads. Without a `version` input, the version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
+
+**Save job check.** `restore` lists the jobs of the run's latest attempt (`GET /repos/{repo}/actions/runs/{run_id}/jobs`) and requires the job recorded in the marker to have concluded `success`. A save job that is still running, failed, skipped or not listed is a miss. A marker without a job (saved by v3.1) needs the whole run to have concluded `success`. A failed lookup is a miss with a notice; a 403 also warns that `actions: read` is missing.
 
 **Head commit check.** A pull request runs its own copy of the workflow file, so it could upload a marker named after somebody else's code. `restore` therefore takes the commit the saving run ran for (`head_sha`) and fetches it from `origin`. For a pull request run, `git merge-tree --write-tree HEAD^1 <head_sha>` must give exactly the tree of `HEAD`; for a `push` run, the tree of `head_sha` must be the tree of `HEAD`. A candidate that cannot be fetched, conflicts or differs is rejected with a notice and the next one is tried. This needs:
 

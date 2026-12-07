@@ -17,13 +17,13 @@ bad() { fail=$((fail + 1)); echo "FAIL $1: $2"; }
 cat > "$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 # Fake curl: serves files from $STUB by URL shape; unknown -> exit 22 like curl -f.
-out=""; name=""; url=""; method=GET
+out=""; name=""; url=""; method=GET; page=1
 echo "$*" >> "$STUB/requests"
 while [ $# -gt 0 ]; do
   case "$1" in
     -X) method="$2"; shift 2 ;;
     -o) out="$2"; shift 2 ;;
-    --data-urlencode) case "$2" in name=*) name="${2#name=}" ;; esac; shift 2 ;;
+    --data-urlencode) case "$2" in name=*) name="${2#name=}" ;; page=*) page="${2#page=}" ;; esac; shift 2 ;;
     http*) url="$1"; shift ;;
     *) shift ;;
   esac
@@ -37,6 +37,9 @@ if [ "$method" = DELETE ]; then # $STUB/delete.<code> makes every delete fail
   exit 0
 fi
 case "$url" in
+  */actions/runs/*/jobs) # jobs-<run>.json, further pages jobs-<run>.json.p<N>
+    id="${url%/jobs}"; id="${id%/attempts/*}"; src="$STUB/jobs-${id##*/}.json"
+    [ "$page" = 1 ] || src="$src.p$page" ;;
   */actions/runs/*/artifacts) id="${url%/artifacts}"; src="$STUB/artifacts-of-${id##*/}.json" ;;
   */actions/workflows/*/runs) src="$STUB/workflow-runs.json" ;;
   */actions/artifacts) src="$STUB/list-$name.json" ;;

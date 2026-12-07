@@ -11,11 +11,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 sel="$here/select-artifact.sh"
 # shellcheck source=build-reuse/cleanup-lib.sh
 . "$here/cleanup-lib.sh"
+# shellcheck source=build-reuse/job-lib.sh
+. "$here/job-lib.sh"
 last="no usable run"
 matched=""
 used_files=""
 passed="false"
 warned=""
+jobs_warned=""
 errors="$(mktemp)"
 
 annotate() { echo "::notice title=build-reuse::$(printf '%s' "$1" | tr '\r\n' '  ')"; }
@@ -86,16 +89,42 @@ check_origin() {
   return 1
 }
 
+# check_verdict RUN_ID RUN_JSON MARKER_FILE: the job that saved the marker
+# succeeded, whatever the rest of the run does. A marker without a job (saved by
+# v3.1) needs the whole run to have succeeded. Sets $last on failure.
+check_verdict() {
+  local job id name jobs
+  job="$(jq -r '.job // ""' "$3" 2>/dev/null)"
+  if [ -z "$job" ]; then
+    last="$(printf '%s' "$2" | "$sel" check-conclusion 2>&1)"
+    return
+  fi
+  id="$(jq -r '.job_id // ""' "$3")"
+  name="$(jq -r '.job_name // .job' "$3")"
+  jobs="$(list_jobs "$API/repos/$REPO/actions/runs/$1/jobs" "$errors")" || { jobs_failed "$1"; return 1; }
+  last="$(printf '%s' "$jobs" | "$sel" check-job "$id" "$name" 2>&1)"
+}
+
+# jobs_failed RUN_ID: sets $last; a 403 also warns once.
+jobs_failed() {
+  last="job lookup for run $1 failed"
+  grep -q 'error: 403' "$errors" || return 0
+  last="job lookup for run $1 was refused (403): the restore job needs 'actions: read'"
+  [ -n "$jobs_warned" ] || echo "::warning title=build-reuse::The job lookup was refused (HTTP 403). Add 'actions: read' to the permissions of the restore job (or the API rate limit is used up)."
+  jobs_warned=1
+}
+
 # try_candidate RUN_ID ARTIFACT_ID: sets $last on failure, $matched on success
 # and $passed once a trusted run has a marker for this tree.
 try_candidate() {
   local run_id="$1" art_id="$2" run dir files_id
   run="$(api "$API/repos/$REPO/actions/runs/$run_id")" || { last="run lookup failed"; return 1; }
-  last="$(printf '%s' "$run" | "$sel" check-run "$REPO" --events "$EVENTS" --workflow "$WORKFLOW" --default-branch "$DEFAULT_BRANCH" 2>&1)" || return 1
+  last="$(printf '%s' "$run" | "$sel" check-run "$REPO" --events "$EVENTS" --workflow "$WORKFLOW" --default-branch "$DEFAULT_BRANCH" --any-conclusion 2>&1)" || return 1
   check_origin "$run_id" "$run" || return 1
   dir="$(mktemp -d)/marker"
   fetch_zip "$art_id" "$dir" || { last="marker download failed"; return 1; }
   last="$("$sel" check-tree "$tree" < "$dir/build-reuse.json" 2>&1)" || return 1
+  check_verdict "$run_id" "$run" "$dir/build-reuse.json" || return 1
   passed="true" # this tree was green, whatever version it was built with
   last="$("$sel" check-marker "$tree" "$version" < "$dir/build-reuse.json" 2>&1)" || return 1
   if [ -n "$WANT_PATH" ]; then

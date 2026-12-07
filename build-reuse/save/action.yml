@@ -2,11 +2,13 @@ name: Save build for reuse
 description: >
   Last job of a pull request workflow (needs: build and all test jobs). Uploads
   a marker artifact '<name>-<tree sha>' holding build-reuse.json (tree sha,
-  version, run id, passed jobs) so build-reuse/restore can skip the
+  version, run id, passed jobs, this job) so build-reuse/restore can skip the
   build and tests on main and release. Optionally also uploads the build output
   as '<name>-<tree sha>-files'. Without path it saves only the test verdict.
   On pull_request it first deletes what earlier runs of this workflow saved for
   the same pull request (needs actions: write; without it the job only warns).
+  Restore requires only this job to have succeeded, not the whole run, so
+  needs: must list every job that should gate reuse.
 
 inputs:
   path:
@@ -36,7 +38,7 @@ inputs:
     required: false
     default: '3'
   token:
-    description: Token with actions write access, to delete superseded artifacts
+    description: Token with actions write access, to look up this job and delete superseded artifacts
     required: false
     default: ${{ github.token }}
 
@@ -60,9 +62,23 @@ runs:
         echo "key=$key" >> "$GITHUB_OUTPUT"
         echo "Saving as $key"
 
+    - name: Find this job
+      id: job
+      shell: bash
+      env:
+        CHECK_RUN_ID: ${{ job.check_run_id }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        API: ${{ github.api_url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "$ACTION_PATH/../find-job.sh"
+
     - name: Write marker
       shell: bash
       env:
+        JOB_ID: ${{ steps.job.outputs.job-id }}
+        JOB_NAME: ${{ steps.job.outputs.job-name }}
         ACTION_PATH: ${{ github.action_path }}
         NEEDS: ${{ inputs.needs }}
         VERSION: ${{ inputs.version }}
