@@ -395,7 +395,7 @@ Pick one of three modes, depending on where your version comes from:
 | Caller versions | `path`, `version` you computed | `path`, `version` you computed | You version the code yourself and the PR run can know `main`'s version in advance |
 | Verdict only | neither `path` nor `version` | neither `path` nor `version` | Everything else: skip only the tests, still build and pack on `main` |
 
-`save` uploads build output only together with a `version`. When `restore` finds a trusted green run for the tree but no output it can use, `hit` is `false` and `tests-passed` is `true`: build, but skip the tests.
+`save` uploads build output only together with a `version`. When `restore` finds a trusted green run for the tree but its version differs or there is no output it can use, `hit` is `false` and `tests-passed` is `true`: build, but skip the tests.
 
 **Caller versions** hit only when the version computed during the PR equals the one computed on `main`. Counter-based schemes, such as GitVersion prerelease counters, usually give a different version after the merge and will miss almost every time; use verdict only there.
 
@@ -511,7 +511,7 @@ Output: `key`.
 
 ### `build-reuse/restore`
 
-Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, with `permissions: actions: read, contents: read, pull-requests: read`. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
+Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **Required job permissions: `actions: read` and `pull-requests: read`** (plus `contents: read` for the checkout). Without `actions: read` no saved run can be looked up; without `pull-requests: read` no pull request build is accepted, and a warning says so. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -526,7 +526,7 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, wit
 | Output | Meaning |
 |---|---|
 | `hit` | `true` if the tree and version match (and the output was downloaded, if `path` is set) |
-| `tests-passed` | `true` on a hit, and when a trusted green run exists for this tree but saved no usable output |
+| `tests-passed` | `true` on a hit, and when a trusted green run exists for this tree but its version differs or it saved no usable output |
 | `run-id` | Run the build came from; empty on a miss |
 | `version` | What the saved version was compared against: the `version` input, else the release bot's version for this commit (empty if not releasable). If you version the code yourself, do not build with the release bot's value |
 | `matched-version` | Version recorded by the reused run; set only on a hit, empty for a verdict-only save |
@@ -540,7 +540,7 @@ The checks per candidate run (newest first, at most 5): successful run of the gi
 - credentials for `git fetch` (the checkout default `persist-credentials: true`),
 - git 2.38 or newer.
 
-**Base branch check.** A pull request into some other branch runs the workflow as merged with that branch, which may have been changed there. So a `pull_request` run counts only if there is a pull request from its head branch and every pull request ever opened from that branch name targets the default branch. A pull request whose base was changed at some point is rejected too. Stacked pull requests and reused branch names can therefore miss; they then build as usual. GitHub no longer lists the pull request on a run once it is merged, so `restore` asks the pull request API.
+**Base branch check.** A pull request into some other branch runs the workflow as merged with that branch, which may have been changed there. So a `pull_request` run counts only if GitHub lists at least one pull request for its head commit (`GET /repos/{repo}/commits/{head_sha}/pulls`) and every listed one targets the default branch and never had its base changed. Commits that are also part of a stacked pull request can therefore miss; they then build as usual. Limit: that list holds open and merged pull requests only. Someone with write access who opens a second pull request for an already used head commit into another branch and closes it without merging is not detected.
 
 It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build.
 

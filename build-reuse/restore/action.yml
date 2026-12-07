@@ -54,7 +54,8 @@ outputs:
   tests-passed:
     description: >
       'true' if a trusted green run exists for this tree, even when hit is false
-      because it saved no usable output: skip the tests, but build.
+      because its version differs or it saved no usable output: skip the tests,
+      but build.
     value: ${{ steps.restore.outputs.tests-passed }}
   run-id:
     description: Id of the workflow run the build came from (empty on a miss)

@@ -11,6 +11,8 @@ sel="$here/select-artifact.sh"
 last="no usable run"
 matched=""
 passed="false"
+warned=""
+errors="$(mktemp)"
 
 annotate() { echo "::notice title=build-reuse::$(printf '%s' "$1" | tr '\r\n' '  ')"; }
 notice() { annotate "No build reused: $1"; }
@@ -30,36 +32,44 @@ fetch_zip() {
   mkdir -p "$2" && cp -R "$tmp/x/." "$2/"
 }
 
+# lookup_failed WHAT: sets $last; a 403 (stderr of curl in $errors) also warns once.
+lookup_failed() {
+  last="$1 failed"
+  grep -q 'error: 403' "$errors" || return 0
+  last="$1 was refused (403): the restore job needs 'pull-requests: read'"
+  [ -n "$warned" ] || echo "::warning title=build-reuse::The $1 was refused (HTTP 403). Add 'pull-requests: read' to the permissions of the restore job (or the API rate limit is used up). No pull request build can be reused until then."
+  warned=1
+}
+
 # check_retarget PR_NUMBER: no base change in its events (at most 5 pages).
 check_retarget() {
   local page events count
   for page in 1 2 3 4 5; do
-    events="$(api -G --data-urlencode per_page=100 --data-urlencode "page=$page" "$API/repos/$REPO/issues/$1/events")" \
-      || { last="event lookup for pull request #$1 failed"; return 1; }
+    events="$(api -G --data-urlencode per_page=100 --data-urlencode "page=$page" "$API/repos/$REPO/issues/$1/events" 2>"$errors")" \
+      || { lookup_failed "event lookup for pull request #$1"; return 1; }
     count="$(printf '%s' "$events" | "$sel" check-events 2>&1)" || { last="pull request #$1: $count"; return 1; }
     [ "$count" -ge 100 ] || return 0
   done
   last="pull request #$1 has too many events to check"; return 1
 }
 
-# check_base BRANCH: pull requests from BRANCH only ever targeted the default branch.
+# check_base HEAD_SHA: the pull requests of that commit target the default branch.
 check_base() {
   local pulls numbers n
-  [ -n "$1" ] && [ -n "$DEFAULT_BRANCH" ] || { last="head or default branch unknown"; return 1; }
-  pulls="$(api -G --data-urlencode "head=${REPO%%/*}:$1" --data-urlencode state=all --data-urlencode per_page=100 "$API/repos/$REPO/pulls")" \
-    || { last="pull request lookup failed (does the token have pull-requests: read?)"; return 1; }
-  numbers="$(printf '%s' "$pulls" | "$sel" check-pulls "$REPO" "$1" "$DEFAULT_BRANCH" 2>&1)" || { last="$numbers"; return 1; }
+  [[ "$1" =~ ^[0-9a-f]+$ ]] && [ -n "$DEFAULT_BRANCH" ] || { last="head commit or default branch unknown"; return 1; }
+  pulls="$(api -G --data-urlencode per_page=100 "$API/repos/$REPO/commits/$1/pulls" 2>"$errors")" \
+    || { lookup_failed "pull request lookup"; return 1; }
+  numbers="$(printf '%s' "$pulls" | "$sel" check-pulls "$DEFAULT_BRANCH" 2>&1)" || { last="$numbers"; return 1; }
   for n in $numbers; do check_retarget "$n" || return 1; done
 }
 
 # check_origin RUN_ID RUN_JSON: where the run came from. Pull request runs need
 # the default branch as base; every run's head commit must lead to HEAD's tree.
 check_origin() {
-  local event sha branch
+  local event sha
   event="$(printf '%s' "$2" | jq -r '.event // ""')"
   sha="$(printf '%s' "$2" | jq -r '.head_sha // ""')"
-  branch="$(printf '%s' "$2" | jq -r '.head_branch // ""')"
-  if [[ "$event" != pull_request* ]] || check_base "$branch"; then
+  if [[ "$event" != pull_request* ]] || check_base "$sha"; then
     last="$("$here/check-head.sh" "$event" "$sha" 2>&1)" && return 0
   fi
   annotate "Rejected run $1: $last"
@@ -67,7 +77,7 @@ check_origin() {
 }
 
 # try_candidate RUN_ID ARTIFACT_ID: sets $last on failure, $matched on success
-# and $passed once a marker for this tree is trusted.
+# and $passed once a trusted run has a marker for this tree.
 try_candidate() {
   local run_id="$1" art_id="$2" run dir files_id
   run="$(api "$API/repos/$REPO/actions/runs/$run_id")" || { last="run lookup failed"; return 1; }
@@ -75,8 +85,9 @@ try_candidate() {
   check_origin "$run_id" "$run" || return 1
   dir="$(mktemp -d)/marker"
   fetch_zip "$art_id" "$dir" || { last="marker download failed"; return 1; }
+  last="$("$sel" check-tree "$tree" < "$dir/build-reuse.json" 2>&1)" || return 1
+  passed="true" # this tree was green, whatever version it was built with
   last="$("$sel" check-marker "$tree" "$version" < "$dir/build-reuse.json" 2>&1)" || return 1
-  passed="true"
   if [ -n "$WANT_PATH" ]; then
     last="$("$sel" check-marker "$tree" "$version" --require-version < "$dir/build-reuse.json" 2>&1)" || return 1
   fi

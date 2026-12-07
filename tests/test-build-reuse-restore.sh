@@ -38,6 +38,7 @@ case "$url" in
   */repos/*/*) src="$STUB/repo.json" ;;
   *) exit 22 ;;
 esac
+if [ -f "$src.403" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 STUB
@@ -78,15 +79,13 @@ files_zip() { # dest
   local d; d="$(mktemp -d)"; mkdir "$d/dist"; echo built > "$d/dist/app.txt"; (cd "$d" && zip -q -r f.zip dist); cp "$d/f.zip" "$1"
 }
 
-pull_json() { # number base
-  printf '{"number":%s,"base":{"ref":"%s"},"head":{"ref":"feat/x","repo":{"full_name":"zannagh/demo"}}}' "$1" "$2"
-}
+fx="$root/tests/fixtures/build-reuse"
 
 # new_stub NAME: API with run 200 (pr.yml, older) and run 201 (lint.yml, newer).
 new_stub() {
   STUB="$work/$1"; mkdir -p "$STUB"; export STUB
   echo '{"id":42}' > "$STUB/repo.json"
-  printf '[%s]' "$(pull_json 7 main)" > "$STUB/pulls.json"
+  cp "$fx/pulls-default.json" "$STUB/pulls.json"
   echo '[{"event":"merged"}]' > "$STUB/events-7.json"
   run_json .github/workflows/pr.yml > "$STUB/run-200.json"
   run_json .github/workflows/lint.yml > "$STUB/run-201.json"
@@ -139,7 +138,7 @@ new_stub mismatch
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\",\"version\":\"1.2.0\"}"
 restore x
 want "version mismatch: miss" hit false
-want "version mismatch: no verdict" tests-passed false
+want "version mismatch: tests still passed" tests-passed true
 want "no matched-version on a miss" matched-version ""
 
 new_stub caller
@@ -166,7 +165,7 @@ head_case() {
 head_case other-code "$other_head" "does not give the tree"
 head_case conflict "$conflict_head" "does not merge cleanly"
 head_case unfetchable 0123456789012345678901234567890123456789 "cannot fetch"
-head_case no-sha "" "no usable head_sha"
+head_case no-sha "" "head commit or default branch unknown"
 
 new_stub forged-first; dest="$work/forged-dest"
 printf '{"artifacts":[%s,%s]}' "$(artifact 12 202 2026-12-03T00:00:00Z)" "$(artifact 10 200 2026-12-01T00:00:00Z)" > "$STUB/list-$key.json"
@@ -204,21 +203,31 @@ base_case() {
   want "base ($1): tests not skipped" tests-passed false
   [[ "$log" == *"Rejected run 200: "*"$2"* ]] && ok "base ($1): notice" || bad "base ($1) notice" "$log"
 }
-new_stub base-other; printf '[%s]' "$(pull_json 7 evil)" > "$STUB/pulls.json"
-base_case other "into another branch"
-new_stub base-second; printf '[%s,%s]' "$(pull_json 7 main)" "$(pull_json 8 evil)" > "$STUB/pulls.json"
-base_case second-pr "#8 into evil"
-new_stub base-none; echo '[]' > "$STUB/pulls.json"
+new_stub base-other; cp "$fx/pulls-other-base.json" "$STUB/pulls.json"
+base_case other "#8 into evil"
+new_stub base-mixed; cp "$fx/pulls-mixed.json" "$STUB/pulls.json"
+base_case mixed "#8 into evil"
+new_stub base-none; cp "$fx/pulls-empty.json" "$STUB/pulls.json"
 base_case none "no pull request"
 new_stub base-api; echo '{"message":"Not Found"}' > "$STUB/pulls.json"
 base_case api-error "Not Found"
+[[ "$log" != *"::warning"* ]] && ok "base: no permission warning for other errors" || bad "warning" "$log"
+new_stub base-403; touch "$STUB/pulls.json.403"
+base_case forbidden "pull-requests: read"
+[[ "$log" == *"::warning title=build-reuse::"*"pull-requests: read"* ]] && ok "403: warns, names the permission" || bad "403 warning" "$log"
+new_stub base-403-events; touch "$STUB/events-7.json.403"
+base_case forbidden-events "pull-requests: read"
+[[ "$log" == *"::warning"* ]] && ok "403 on events: warns" || bad "403 events warning" "$log"
 new_stub base-moved; echo '[{"event":"base_ref_changed"}]' > "$STUB/events-7.json"
 base_case retargeted "was changed"
 new_stub base-ok
 restore x
 want "base: default branch PR hits" hit true
 want "base: hit means tests passed" tests-passed true
-grep -q 'head=zannagh:feat/x .*state=all' "$STUB/requests" && ok "base: looks up all PRs of the branch" || bad "base query" "$(cat "$STUB/requests")"
+new_stub othertree; marker_zip "$STUB/zip-10.zip" '{"tree":"0000","version":"1.1.0"}'
+restore x
+want "other tree in marker: tests not skipped" tests-passed false
+grep -q "/commits/$pr_head/pulls" "$STUB/requests" && ok "base: looks up the PRs of the head commit" || bad "base query" "$(cat "$STUB/requests")"
 
 new_stub noid
 echo '{}' > "$STUB/repo.json"

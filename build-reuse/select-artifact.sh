@@ -18,14 +18,17 @@
 #     come from --default-branch (required when push is allowed). Pull requests
 #     the run still lists must target --default-branch.
 #
-#   select-artifact.sh check-pulls REPO BRANCH DEFAULT_BRANCH
-#     stdin: response of GET /repos/{repo}/pulls?head=owner:BRANCH&state=all
-#     There must be a pull request from BRANCH and every one must target
+#   select-artifact.sh check-pulls DEFAULT_BRANCH
+#     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls
+#     There must be a pull request for the commit and every one must target
 #     DEFAULT_BRANCH. stdout: their numbers.
 #
 #   select-artifact.sh check-events
 #     stdin: response of GET /repos/{repo}/issues/{number}/events (one page)
 #     Rejects a pull request whose base was ever changed. stdout: page length.
+#
+#   select-artifact.sh check-tree TREE
+#     stdin: build-reuse.json. The tree must match.
 #
 #   select-artifact.sh check-marker TREE VERSION [--require-version]
 #     stdin: build-reuse.json from the artifact. The tree must match. If the
@@ -108,18 +111,15 @@ check_run() {
 }
 
 check_pulls() {
-  local repo="$1" branch="$2" default="$3" input mine other
+  local default="$1" input other
   input="$(cat)"
   printf '%s' "$input" | jq -e 'type == "array"' >/dev/null 2>&1 || die "$(api_error "$input")"
-  [ "$(printf '%s' "$input" | jq length)" -lt 100 ] || die "too many pull requests from $branch to check"
-  mine="$(printf '%s' "$input" | jq -c --arg repo "$repo" --arg branch "$branch" '
-    [.[] | select(.head.ref == $branch
-      and ((.head.repo.full_name // "") | ascii_downcase) == ($repo | ascii_downcase))]')"
-  [ "$mine" != "[]" ] || die "no pull request found from branch $branch"
-  other="$(printf '%s' "$mine" | jq -r --arg d "$default" \
+  [ "$(printf '%s' "$input" | jq length)" -gt 0 ] || die "no pull request found for the head commit"
+  [ "$(printf '%s' "$input" | jq length)" -lt 100 ] || die "too many pull requests for the head commit to check"
+  other="$(printf '%s' "$input" | jq -r --arg d "$default" \
     '[.[] | select(.base.ref != $d) | "#\(.number) into \(.base.ref)"] | join(", ")')"
-  [ -z "$other" ] || die "pull request from $branch into another branch than $default: $other"
-  printf '%s' "$mine" | jq -r '.[].number'
+  [ -z "$other" ] || die "head commit has a pull request into another branch than $default: $other"
+  printf '%s' "$input" | jq -r '.[].number'
 }
 
 check_events() {
@@ -132,13 +132,18 @@ check_events() {
   printf '%s' "$input" | jq length
 }
 
+check_tree() { # TREE, marker on stdin
+  local m_tree
+  m_tree="$(jq -r '.tree // empty' 2>/dev/null)" || m_tree=""
+  [ -n "$m_tree" ] || die "marker unreadable or without tree"
+  [ "$m_tree" = "$1" ] || die "tree mismatch (saved $m_tree, here $1)"
+}
+
 check_marker() {
-  local tree="$1" version="${2:-}" require=0 input m_tree m_version
+  local tree="$1" version="${2:-}" require=0 input m_version
   [ "${3:-}" = "--require-version" ] && require=1
   input="$(cat)"
-  m_tree="$(printf '%s' "$input" | jq -r '.tree // empty' 2>/dev/null)" || m_tree=""
-  [ -n "$m_tree" ] || die "marker unreadable or without tree"
-  [ "$m_tree" = "$tree" ] || die "tree mismatch (saved $m_tree, here $tree)"
+  printf '%s' "$input" | check_tree "$tree" || exit 1
   if printf '%s' "$input" | jq -e 'has("version")' >/dev/null; then
     m_version="$(printf '%s' "$input" | jq -r '.version // ""')"
     [ "$m_version" = "$version" ] \
@@ -152,8 +157,9 @@ case "${1:-}" in
   candidates) shift; candidates "$@" ;;
   files-artifact) shift; [ $# -ge 1 ] || die "usage: files-artifact RUN_ID"; files_artifact "$@" ;;
   check-run) shift; [ $# -ge 1 ] || die "usage: check-run REPO [options]"; check_run "$@" ;;
-  check-pulls) shift; [ $# -ge 3 ] || die "usage: check-pulls REPO BRANCH DEFAULT_BRANCH"; check_pulls "$@" ;;
+  check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH"; check_pulls "$@" ;;
+  check-tree) shift; [ $# -ge 1 ] || die "usage: check-tree TREE"; check_tree "$@" ;;
   check-events) check_events ;;
   check-marker) shift; [ $# -ge 1 ] || die "usage: check-marker TREE VERSION"; check_marker "$@" ;;
-  *) die "usage: select-artifact.sh candidates|files-artifact|check-run|check-pulls|check-events|check-marker ..." ;;
+  *) die "usage: select-artifact.sh candidates|files-artifact|check-run|check-pulls|check-events|check-tree|check-marker ..." ;;
 esac
