@@ -60,15 +60,16 @@ check_retarget() {
   last="pull request #$1 has too many events to check"; return 1
 }
 
-# check_base HEAD_SHA BRANCH: the pull requests of that commit, and all from that
-# branch (closed ones too), target the default branch and were never retargeted.
+# check_base HEAD_SHA BRANCH: the pull requests with that commit as their head,
+# and all from that branch (closed ones too), target the default branch and were
+# never retargeted.
 check_base() {
   local pulls numbers named n
   [[ "$1" =~ ^[0-9a-f]+$ ]] && [ -n "$2" ] && [ -n "$DEFAULT_BRANCH" ] \
     || { last="head commit, head branch or default branch unknown"; return 1; }
   pulls="$(api -G --data-urlencode per_page=100 "$API/repos/$REPO/commits/$1/pulls" 2>"$errors")" \
     || { lookup_failed "pull request lookup"; return 1; }
-  numbers="$(printf '%s' "$pulls" | "$sel" check-pulls "$DEFAULT_BRANCH" 2>&1)" || { last="$numbers"; return 1; }
+  numbers="$(printf '%s' "$pulls" | "$sel" check-pulls "$DEFAULT_BRANCH" --head "$1" "$REPO" 2>&1)" || { last="$numbers"; return 1; }
   pulls="$(api -G --data-urlencode "head=${REPO%%/*}:$2" --data-urlencode state=all --data-urlencode per_page=100 \
     "$API/repos/$REPO/pulls" 2>"$errors")" || { lookup_failed "pull request lookup"; return 1; }
   named="$(printf '%s' "$pulls" | "$sel" check-pulls "$DEFAULT_BRANCH" --allow-empty 2>&1)" || { last="$named"; return 1; }

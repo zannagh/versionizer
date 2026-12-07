@@ -27,11 +27,13 @@
 #     or, if none has it (empty, or a re-run), every job named exactly NAME
 #     must have concluded success.
 #
-#   select-artifact.sh check-pulls DEFAULT_BRANCH [--allow-empty]
-#     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls, or (with
-#     --allow-empty) of GET /repos/{repo}/pulls?head=owner:branch&state=all
-#     Every listed pull request must target DEFAULT_BRANCH; without
-#     --allow-empty there must be one. stdout: their numbers.
+#   select-artifact.sh check-pulls DEFAULT_BRANCH [--allow-empty | --head SHA REPO]
+#     stdin: response of GET /repos/{repo}/commits/{head sha}/pulls (with
+#     --head), or of GET /repos/{repo}/pulls?head=owner:branch&state=all (with
+#     --allow-empty). --head keeps only pull requests whose head is SHA in REPO,
+#     so one that merely contains the commit (stacked on it) is ignored. Every
+#     remaining pull request must target DEFAULT_BRANCH; without --allow-empty
+#     there must be one. stdout: their numbers.
 #
 #   select-artifact.sh check-events
 #     stdin: response of GET /repos/{repo}/issues/{number}/events (one page)
@@ -140,12 +142,19 @@ check_run() {
 }
 
 check_pulls() {
-  local default="$1" empty="${2:-}" input other
+  local default="$1" mode="${2:-}" sha="${3:-}" repo="${4:-}" input other
   input="$(cat)"
   printf '%s' "$input" | jq -e 'type == "array"' >/dev/null 2>&1 || die "$(api_error "$input")"
-  [ "$empty" = --allow-empty ] || [ "$(printf '%s' "$input" | jq length)" -gt 0 ] \
-    || die "no pull request found for the head commit"
   [ "$(printf '%s' "$input" | jq length)" -lt 100 ] || die "too many pull requests to check"
+  if [ "$mode" = --head ]; then
+    [ -n "$sha" ] && [ -n "$repo" ] || die "usage: check-pulls DEFAULT_BRANCH --head SHA REPO"
+    input="$(printf '%s' "$input" | jq -c --arg sha "$sha" --arg repo "$repo" '
+      [.[] | select(.head.sha == $sha
+        and ((.head.repo.full_name // "") | ascii_downcase) == ($repo | ascii_downcase))]')" \
+      || die "unexpected API response for the pull requests"
+  fi
+  [ "$mode" = --allow-empty ] || [ "$(printf '%s' "$input" | jq length)" -gt 0 ] \
+    || die "no pull request found for the head commit"
   other="$(printf '%s' "$input" | jq -r --arg d "$default" \
     '[.[] | select(.base.ref != $d) | "#\(.number) into \(.base.ref)"] | join(", ")')"
   [ -z "$other" ] || die "pull request into another branch than $default: $other"
@@ -189,7 +198,7 @@ case "${1:-}" in
   check-run) shift; [ $# -ge 1 ] || die "usage: check-run REPO [options]"; check_run "$@" ;;
   check-conclusion) check_conclusion ;;
   check-job) shift; [ $# -ge 2 ] || die "usage: check-job JOB_ID NAME"; check_job "$@" ;;
-  check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH [--allow-empty]"; check_pulls "$@" ;;
+  check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH [--allow-empty | --head SHA REPO]"; check_pulls "$@" ;;
   check-tree) shift; [ $# -ge 1 ] || die "usage: check-tree TREE"; check_tree "$@" ;;
   check-events) check_events ;;
   check-marker) shift; [ $# -ge 1 ] || die "usage: check-marker TREE VERSION"; check_marker "$@" ;;

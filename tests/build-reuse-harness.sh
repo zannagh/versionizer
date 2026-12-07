@@ -93,13 +93,16 @@ files_zip() { # dest
 }
 
 fx="$root/tests/fixtures/build-reuse"
+stub_pulls() { # fixture [file] [head-sha]: as an API response, @HEAD@ filled in
+  sed "s/@HEAD@/${3-$pr_head}/g" "$fx/$1" > "$STUB/${2:-pulls.json}"
+}
 
 # new_stub NAME: API with run 200 (pr.yml, older) and run 201 (lint.yml, newer).
 new_stub() {
   STUB="$work/$1"; mkdir -p "$STUB"; export STUB
   echo '{"id":42}' > "$STUB/repo.json"
-  cp "$fx/pulls-default.json" "$STUB/pulls.json"
-  cp "$fx/pulls-default.json" "$STUB/branch-pulls.json"
+  stub_pulls pulls-default.json
+  stub_pulls pulls-default.json branch-pulls.json
   echo '[{"event":"merged"}]' > "$STUB/events-7.json"
   run_json .github/workflows/pr.yml > "$STUB/run-200.json"
   run_json .github/workflows/lint.yml > "$STUB/run-201.json"

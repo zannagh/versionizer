@@ -1,2 +1,2 @@
-[{"number": 7, "base": {"ref": "main"}},
- {"number": 8, "base": {"ref": "evil"}}]
+[{"number": 7, "base": {"ref": "main"}, "head": {"ref": "feat/x", "sha": "@HEAD@", "repo": {"full_name": "zannagh/demo"}}},
+ {"number": 8, "base": {"ref": "evil"}, "head": {"ref": "feat/x", "sha": "@HEAD@", "repo": {"full_name": "zannagh/demo"}}}]
