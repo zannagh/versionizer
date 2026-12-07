@@ -1,0 +1,102 @@
+# Caller workflows for build-reuse (v3). Copy each part to its own file under
+# .github/workflows/. A green PR run builds a second time with the version main
+# will get after the merge and saves it; main and release reuse that build and
+# skip build and tests only if the tree and the version both match.
+# Replace ./build.sh and ./test.sh with your own commands.
+
+# ---- .github/workflows/pr.yml ------------------------------------------
+name: PR
+on:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./build.sh
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./test.sh
+
+  save:
+    # Last job: only runs when the build and every test job passed.
+    needs: [build, unit-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7   # the same merge ref the tests ran on
+        with:
+          fetch-depth: 0
+      - id: expected
+        uses: zannagh/versionizer/build-reuse/expected-version@v3
+      - name: Build again with the version main will get
+        run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist
+      - uses: zannagh/versionizer/build-reuse/save@v3
+        with:
+          path: dist
+          version: ${{ steps.expected.outputs.version }}
+          needs: ${{ toJSON(needs) }}
+      # Verdict only (skip tests on main, still build and pack there):
+      # drop the build step and `path`/`version`.
+
+# ---- .github/workflows/main.yml ----------------------------------------
+# name: Main
+# on:
+#   push:
+#     branches: [main]
+#   release:
+#     types: [published]
+#
+# jobs:
+#   restore:
+#     runs-on: ubuntu-latest
+#     permissions:
+#       contents: read
+#       actions: read              # needed to look up the PR run
+#     outputs:
+#       hit: ${{ steps.restore.outputs.hit }}
+#       version: ${{ steps.restore.outputs.version }}
+#     steps:
+#       - uses: actions/checkout@v7
+#         with:
+#           fetch-depth: 0
+#       - id: restore
+#         uses: zannagh/versionizer/build-reuse/restore@v3
+#         with:
+#           workflow: .github/workflows/pr.yml
+#           path: dist
+#       - uses: actions/upload-artifact@v7
+#         if: steps.restore.outputs.hit == 'true'
+#         with:
+#           name: dist
+#           path: dist
+#
+#   build:
+#     needs: restore
+#     if: needs.restore.outputs.hit != 'true'
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: actions/checkout@v7
+#         with:
+#           fetch-depth: 0
+#       - run: ./build.sh --version "${{ needs.restore.outputs.version }}" --out dist
+#       - run: ./test.sh
+#       - uses: actions/upload-artifact@v7
+#         with:
+#           name: dist
+#           path: dist
+#
+#   publish:
+#     needs: [restore, build]
+#     # Runs when build ran green or was skipped because of a hit.
+#     if: ${{ !cancelled() && !failure() }}
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: actions/download-artifact@v8
+#         with:
+#           name: dist
+#           path: dist
+#       - run: echo "publish dist (version ${{ needs.restore.outputs.version }})"

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Implements build-reuse/restore. Never fails; writes outputs to $GITHUB_OUTPUT.
+# Env: NAME EVENTS WORKFLOW WANT_PATH PREFIX DEFAULT_BRANCH REPO API GH_TOKEN
+#      GITHUB_OUTPUT RUNNER_TEMP
+# Run in the checked out repository (full history and tags). Needs curl, jq, unzip.
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sel="$here/select-artifact.sh"
+last="no usable run"
+
+notice() { echo "::notice title=build-reuse::No build reused: $(printf '%s' "$1" | tr '\r\n' '  ')"; }
+miss() { notice "$1"; echo "hit=false" >> "$GITHUB_OUTPUT"; echo "run-id=" >> "$GITHUB_OUTPUT"; exit 0; }
+api() { curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
+
+list() { # artifact name -> JSON listing
+  api -G --data-urlencode "name=$1" --data-urlencode per_page=30 "$API/repos/$REPO/actions/artifacts"
+}
+
+# fetch_zip ARTIFACT_ID DEST: download and unpack; DEST only appears when complete.
+fetch_zip() {
+  local tmp zip
+  tmp="$(mktemp -d)"; zip="$tmp/a.zip"
+  api -L -o "$zip" "$API/repos/$REPO/actions/artifacts/$1/zip" || return 1
+  unzip -q -o "$zip" -d "$tmp/x" || return 1
+  mkdir -p "$2" && cp -R "$tmp/x/." "$2/"
+}
+
+# try_candidate RUN_ID ARTIFACT_ID: sets $last on failure.
+try_candidate() {
+  local run_id="$1" art_id="$2" run dir require="" files_id
+  run="$(api "$API/repos/$REPO/actions/runs/$run_id")" || { last="run lookup failed"; return 1; }
+  last="$(printf '%s' "$run" | "$sel" check-run "$REPO" --events "$EVENTS" --workflow "$WORKFLOW" --default-branch "$DEFAULT_BRANCH" 2>&1)" || return 1
+  dir="$(mktemp -d)/marker"
+  fetch_zip "$art_id" "$dir" || { last="marker download failed"; return 1; }
+  [ -z "$WANT_PATH" ] || require="--require-version"
+  last="$("$sel" check-marker "$tree" "$version" $require < "$dir/build-reuse.json" 2>&1)" || return 1
+  [ -n "$WANT_PATH" ] || return 0
+  files_id="$(list "$key-files" | "$sel" files-artifact "$run_id" 2>&1)" || { last="$files_id"; return 1; }
+  fetch_zip "$files_id" "$WANT_PATH" || { last="output download failed"; return 1; }
+}
+
+[ -n "$WORKFLOW" ] || miss "input workflow is required (the PR workflow file that runs build-reuse/save)"
+version="$("$here/head-version.sh" "$PREFIX" "$DEFAULT_BRANCH" 2>/dev/null)" || version=""
+echo "version=$version" >> "$GITHUB_OUTPUT"
+key="$("$here/tree-key.sh" "$NAME")" || miss "cannot compute the tree of HEAD (is the repository checked out?)"
+echo "key=$key" >> "$GITHUB_OUTPUT"
+tree="$(git rev-parse 'HEAD^{tree}')"
+
+artifacts="$(list "$key")" || miss "artifact lookup failed"
+repo_id="$(api "$API/repos/$REPO" | jq -r '.id // empty')" || repo_id=""
+[ -n "$repo_id" ] || miss "repository lookup failed"
+cands="$(printf '%s' "$artifacts" | "$sel" candidates "$repo_id" 2>&1)" || miss "$cands ($key)"
+
+while read -r run_id art_id; do
+  if try_candidate "$run_id" "$art_id"; then
+    echo "Found $key in run $run_id"
+    echo "hit=true" >> "$GITHUB_OUTPUT"
+    echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+done <<< "$cands"
+miss "$last ($key)"

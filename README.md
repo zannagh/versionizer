@@ -383,6 +383,130 @@ mode: dry-run   # dry-run | release | off
 
 The release is created with `GITHUB_TOKEN`, so it does not start `release: published` workflows. Publish in a later job that reads the outputs, as shown above. The calculator is plain bash (`release/`) and is tested by `tests/test-next-version.sh`.
 
+## Reuse PR builds
+
+`build-reuse/*` lets push-to-main and release runs skip the build and the tests when the green PR run already did both for the very same code **and** the very same version.
+
+How it works:
+
+1. The PR run builds a second time on the same runner with the version `main` will get after the merge (`build-reuse/expected-version`), and `build-reuse/save` uploads that output. The artifact is named `<name>-<tree sha>` and contains `build-reuse.json` with the tree SHA and that version. The tree is `git rev-parse HEAD^{tree}` of the tested commit; on `pull_request` that is the merge ref, i.e. the PR merged into the base at test time.
+2. On `main` and on `release`, `build-reuse/restore` computes the version itself as usual and reports `hit=true` only if the tree **and** the version both match. Otherwise `hit=false` and the full build runs.
+3. On a hit, the caller skips build and tests and publishes the restored output. No binary ever carries a version other than the one `main` computed.
+
+It hits when `main` did not change between the PR's last run and the merge (same tree, same version); otherwise the full run happens. The expected version assumes GitHub's squash message: subject = PR title, body = the PR's commit subjects as `* ` bullets. A repository that merges differently (merge commits, rebase) will see misses, never wrong versions. A breaking change that appears only in the PR body (a `BREAKING CHANGE:` footer) is not seen by the expected version; `main` then computes a different version and the run is a safe miss.
+
+Without `path`, `save` and `restore` work as a plain test verdict: the marker alone is saved, and on a hit you skip only the tests and still build and pack with `main`'s own version.
+
+> **Warning:** only publish restored output when `hit` is `true`. Output restored for any other reason (or built without the expected version) carries the PR's version.
+
+```yaml
+# PR workflow
+build:                       # normal PR build
+  # ...
+unit-tests:
+  # ...
+save:
+  needs: [build, unit-tests]
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - id: expected
+      uses: zannagh/versionizer/build-reuse/expected-version@v3
+    - run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist   # second build, same runner
+    - uses: zannagh/versionizer/build-reuse/save@v3
+      with:
+        path: dist
+        version: ${{ steps.expected.outputs.version }}
+        needs: ${{ toJSON(needs) }}
+
+# Main workflow (push to main, release)
+restore:
+  runs-on: ubuntu-latest
+  permissions:
+    actions: read
+    contents: read
+  outputs:
+    hit: ${{ steps.restore.outputs.hit }}
+    version: ${{ steps.restore.outputs.version }}
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - id: restore
+      uses: zannagh/versionizer/build-reuse/restore@v3
+      with:
+        workflow: .github/workflows/pr.yml
+        path: dist
+    - uses: actions/upload-artifact@v7   # hand the restored output to later jobs
+      if: steps.restore.outputs.hit == 'true'
+      with:
+        name: dist
+        path: dist
+build:
+  needs: restore
+  if: needs.restore.outputs.hit != 'true'      # tests the same way
+publish:
+  needs: [restore, build]
+  if: ${{ !cancelled() && !failure() }}
+  # download `dist` (restored or freshly built) and publish
+```
+
+See `examples/build-reuse-caller.yml` for the full workflows.
+
+### `build-reuse/expected-version`
+
+For `pull_request` runs, with a checkout using `fetch-depth: 0`. Creates, in a throwaway worktree, the base branch plus one squash commit (subject = PR title, body = commit subjects as bullets) and runs the release bot's calculator on it.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `base-ref` | `github.base_ref` | Base branch |
+| `title` | PR title | Subject of the squash commit |
+| `tag-prefix` | `v` | Prefix of release tags |
+
+Output `version`: empty if the merge would not release. The step fails if the version cannot be computed (shallow checkout, not a PR run), so a failed computation never ends up as an unversioned build in the cache.
+
+### `build-reuse/save`
+
+Use it as the last PR job (`needs:` the build and all test jobs).
+
+| Input | Default | Meaning |
+|---|---|---|
+| `path` | empty | Optional build output, one path per line, uploaded as `<name>-<tree sha>-files`. Empty saves only the verdict |
+| `version` | empty | Expected version from `expected-version`, recorded in the marker. Empty records none (verdict only) |
+| `needs` | empty | `${{ toJSON(needs) }}`; the passed jobs are recorded in the marker |
+| `name` | `build` | Artifact name prefix |
+| `retention-days` | `7` | Days to keep the artifacts |
+
+Output: `key`.
+
+### `build-reuse/restore`
+
+Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout, with `permissions: actions: read`. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the marker: same tree, and if the marker records a version, the same version as computed here.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `workflow` | required | Path of the PR workflow file that runs `save`, e.g. `.github/workflows/pr.yml`. Only runs of that workflow count, so a workflow with fewer tests cannot stand in for it |
+| `path` | empty | Optional directory to download the saved output into. If set, the saved build must record a version. If the marker or output cannot be downloaded, the next candidate is tried |
+| `name` | `build` | Same prefix as in `save` |
+| `tag-prefix` | `v` | Prefix of release tags, to compute the version |
+| `accept-events` | `pull_request` | Comma separated events the saving run may have had. A `push` run only counts when it ran on the default branch |
+| `token` | `github.token` | Token with `actions: read` |
+
+| Output | Meaning |
+|---|---|
+| `hit` | `true` if the tree and version match (and the output was downloaded, if `path` is set) |
+| `run-id` | Run the build came from; empty on a miss |
+| `version` | Version computed for this commit; empty if not releasable |
+| `key` | The looked-up artifact name |
+
+The checks per candidate run (newest first, at most 5): successful run of the given workflow, allowed event, head repository is this repository, marker tree and version match (a marker that records a version must equal the one computed here exactly), and the output downloads. The version is computed like the release bot does, including its rule that only the tip of the default branch is releasable. It needs `curl`, `jq` and `unzip` on the runner. A re-run of `save` overwrites its artifacts.
+
+It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build.
+
+The `release` event works the same way with the tagged commit's tree and tag. A push-to-main run may also call `save` after its own green build so a release after a non-PR push still hits; give the release job `accept-events: pull_request,push` for that. The selection logic is `build-reuse/select-artifact.sh`, tested by `tests/test-build-reuse.sh`.
+
 ## NuGet Package (Local .NET Versioning)
 
 The `Versionizer` NuGet package provides automatic GitVersion-based versioning that works in **every** .NET build environment — `dotnet build`, Visual Studio (any version), Rider, VSCode. Unlike `GitVersion.MsBuild`, it uses the CLI tool instead of a managed MSBuild task assembly, so there are no IDE compatibility issues.

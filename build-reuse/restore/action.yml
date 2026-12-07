@@ -1,0 +1,75 @@
+name: Restore reused build
+description: >
+  For push-to-main and release runs (checkout with fetch-depth: 0). Computes the
+  version the release bot gives this commit, then looks for the artifact that a
+  green pull request run saved for the same tree with build-reuse/save. hit is
+  true only if the tree and the recorded version both match, so no restored
+  binary carries a version other than the one computed here. Never fails the
+  job: on a miss or an API error hit is 'false' and a notice says why.
+
+inputs:
+  workflow:
+    description: >
+      Path of the pull request workflow file that runs build-reuse/save, for
+      example .github/workflows/pr.yml. Only runs of that workflow count, so a
+      workflow that runs fewer tests cannot stand in for it.
+    required: true
+  path:
+    description: >
+      Optional directory to download the saved build output into. Leave empty to
+      only get the verdict. If set, the saved build must record a version, and
+      if its download fails the next candidate is tried.
+    required: false
+    default: ''
+  name:
+    description: Artifact name prefix, same as the one given to build-reuse/save
+    required: false
+    default: build
+  accept-events:
+    description: >
+      Comma separated events the saving run may have had. Add push to also
+      reuse builds saved by a push run on the default branch.
+    required: false
+    default: pull_request
+  tag-prefix:
+    description: Prefix of release tags, used to compute the version
+    required: false
+    default: v
+  token:
+    description: Token with actions read access
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  hit:
+    description: 'true if a build was found and downloaded, else false'
+    value: ${{ steps.restore.outputs.hit }}
+  run-id:
+    description: Id of the workflow run the build came from (empty on a miss)
+    value: ${{ steps.restore.outputs.run-id }}
+  key:
+    description: Artifact name that was looked up, '<name>-<tree sha>'
+    value: ${{ steps.restore.outputs.key }}
+  version:
+    description: Version the release bot computes for this commit (empty if none)
+    value: ${{ steps.restore.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore build
+      id: restore
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        EVENTS: ${{ inputs.accept-events }}
+        WORKFLOW: ${{ inputs.workflow }}
+        WANT_PATH: ${{ inputs.path }}
+        PREFIX: ${{ inputs.tag-prefix }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        API: ${{ github.api_url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "$ACTION_PATH/../restore.sh"
