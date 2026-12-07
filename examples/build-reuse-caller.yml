@@ -2,6 +2,9 @@
 # .github/workflows/. A green PR run builds a second time with the version main
 # will get after the merge and saves it; main and release reuse that build and
 # skip build and tests only if the tree and the version both match.
+# This is the release-bot mode. If you version the code yourself, pass your
+# version to save AND restore as `version`, and build with exactly that value
+# (see the README: counter-based versions will almost always miss).
 # Replace ./build.sh and ./test.sh with your own commands.
 
 # ---- .github/workflows/pr.yml ------------------------------------------
@@ -40,7 +43,7 @@ jobs:
           version: ${{ steps.expected.outputs.version }}
           needs: ${{ toJSON(needs) }}
       # Verdict only (skip tests on main, still build and pack there):
-      # drop the build step and `path`/`version`.
+      # drop expected-version, the build step and `path`/`version`.
 
 # ---- .github/workflows/main.yml ----------------------------------------
 # name: Main
@@ -62,7 +65,7 @@ jobs:
 #     steps:
 #       - uses: actions/checkout@v7
 #         with:
-#           fetch-depth: 0
+#           fetch-depth: 0       # restore also checks the PR head against this history
 #       - id: restore
 #         uses: zannagh/versionizer/build-reuse/restore@v3
 #         with:

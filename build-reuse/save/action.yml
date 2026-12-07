@@ -2,7 +2,7 @@ name: Save build for reuse
 description: >
   Last job of a pull request workflow (needs: build and all test jobs). Uploads
   a marker artifact '<name>-<tree sha>' holding build-reuse.json (tree sha,
-  expected version, run id, passed jobs) so build-reuse/restore can skip the
+  version, run id, passed jobs) so build-reuse/restore can skip the
   build and tests on main and release. Optionally also uploads the build output
   as '<name>-<tree sha>-files'. Without path it saves only the test verdict.
 
@@ -10,13 +10,14 @@ inputs:
   path:
     description: >
       Optional files or directories to upload, one per line. Build them with the
-      version from build-reuse/expected-version. Empty saves only the verdict.
+      version given as the version input. Empty saves only the verdict.
     required: false
     default: ''
   version:
     description: >
-      Version main is expected to get (output of build-reuse/expected-version).
-      Restore only reuses the build if main computes the same version.
+      Version the saved output was built with: your own, or the output of
+      build-reuse/expected-version. Restore only reuses the build for the same
+      version. Empty records none (verdict only).
     required: false
     default: ''
   needs:

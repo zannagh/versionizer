@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Implements build-reuse/restore. Never fails; writes outputs to $GITHUB_OUTPUT.
 # Env: NAME EVENTS WORKFLOW WANT_PATH PREFIX DEFAULT_BRANCH REPO API GH_TOKEN
-#      GITHUB_OUTPUT RUNNER_TEMP
+#      GITHUB_OUTPUT RUNNER_TEMP, optional CALLER_VERSION (the version the caller
+#      builds HEAD with; replaces the release bot calculation)
 # Run in the checked out repository (full history and tags). Needs curl, jq, unzip.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 sel="$here/select-artifact.sh"
 last="no usable run"
+matched=""
 
-notice() { echo "::notice title=build-reuse::No build reused: $(printf '%s' "$1" | tr '\r\n' '  ')"; }
+annotate() { echo "::notice title=build-reuse::$(printf '%s' "$1" | tr '\r\n' '  ')"; }
+notice() { annotate "No build reused: $1"; }
 miss() { notice "$1"; echo "hit=false" >> "$GITHUB_OUTPUT"; echo "run-id=" >> "$GITHUB_OUTPUT"; exit 0; }
 api() { curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
 
@@ -26,22 +29,38 @@ fetch_zip() {
   mkdir -p "$2" && cp -R "$tmp/x/." "$2/"
 }
 
-# try_candidate RUN_ID ARTIFACT_ID: sets $last on failure.
+# check_head RUN_ID RUN_JSON: the run's head commit must lead to HEAD's tree.
+check_head() {
+  local event sha
+  event="$(printf '%s' "$2" | jq -r '.event // ""')"
+  sha="$(printf '%s' "$2" | jq -r '.head_sha // ""')"
+  last="$("$here/check-head.sh" "$event" "$sha" 2>&1)" && return 0
+  annotate "Rejected run $1: $last"
+  return 1
+}
+
+# try_candidate RUN_ID ARTIFACT_ID: sets $last on failure, $matched on success.
 try_candidate() {
   local run_id="$1" art_id="$2" run dir require="" files_id
   run="$(api "$API/repos/$REPO/actions/runs/$run_id")" || { last="run lookup failed"; return 1; }
   last="$(printf '%s' "$run" | "$sel" check-run "$REPO" --events "$EVENTS" --workflow "$WORKFLOW" --default-branch "$DEFAULT_BRANCH" 2>&1)" || return 1
+  check_head "$run_id" "$run" || return 1
   dir="$(mktemp -d)/marker"
   fetch_zip "$art_id" "$dir" || { last="marker download failed"; return 1; }
   [ -z "$WANT_PATH" ] || require="--require-version"
   last="$("$sel" check-marker "$tree" "$version" $require < "$dir/build-reuse.json" 2>&1)" || return 1
+  matched="$(jq -r '.version // ""' < "$dir/build-reuse.json")"
   [ -n "$WANT_PATH" ] || return 0
   files_id="$(list "$key-files" | "$sel" files-artifact "$run_id" 2>&1)" || { last="$files_id"; return 1; }
   fetch_zip "$files_id" "$WANT_PATH" || { last="output download failed"; return 1; }
 }
 
 [ -n "$WORKFLOW" ] || miss "input workflow is required (the PR workflow file that runs build-reuse/save)"
-version="$("$here/head-version.sh" "$PREFIX" "$DEFAULT_BRANCH" 2>/dev/null)" || version=""
+version="${CALLER_VERSION:-}"
+case "$version" in *$'\n'* | *$'\r'*) miss "input version must be a single line" ;; esac
+if [ -z "$version" ]; then
+  version="$("$here/head-version.sh" "$PREFIX" "$DEFAULT_BRANCH" 2>/dev/null)" || version=""
+fi
 echo "version=$version" >> "$GITHUB_OUTPUT"
 key="$("$here/tree-key.sh" "$NAME")" || miss "cannot compute the tree of HEAD (is the repository checked out?)"
 echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -57,6 +76,7 @@ while read -r run_id art_id; do
     echo "Found $key in run $run_id"
     echo "hit=true" >> "$GITHUB_OUTPUT"
     echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
+    echo "matched-version=$matched" >> "$GITHUB_OUTPUT"
     exit 0
   fi
 done <<< "$cands"

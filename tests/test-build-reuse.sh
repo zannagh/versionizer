@@ -144,6 +144,13 @@ test_strict() {
   # B1: expected-version fails loudly outside a PR checkout.
   new_pr_repo v7 "feat: x"
   expect "B1: expected-version fails without PR head" 1 "not found" "$root/build-reuse/expected-version.sh" --base main --title "feat: x"
+  new_pr_repo v8 "Add the thing"
+  expect "expected: non-conventional title fails" 1 "cannot compute a version" "$root/build-reuse/expected-version.sh" --base main --head pr --title "Add the thing"
+  expect "expected: unknown type fails" 1 "cannot compute a version" "$root/build-reuse/expected-version.sh" --base main --head pr --title "Update: the thing"
+  vexpect "expected: failure prints no version" "$(expected 'Add the thing' 2>/dev/null)" ""
+  [ "$(git worktree list | wc -l | tr -d ' ')" = 1 ] && ok "expected removes its worktree on failure" || bad "worktree" "left over"
+  new_pr_repo v9 "feat: x"
+  vexpect "expected: releasable bullet computes despite the title" "$(expected 'Add the thing')" 1.1.0
   # S4: both uploads overwrite on re-run.
   [ "$(grep -c 'overwrite: true' "$root/build-reuse/save/action.yml")" = 2 ] && ok "S4: uploads overwrite" || bad "S4" "overwrite missing"
   cd "$root" || exit 1

@@ -40,18 +40,33 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 STUB
 chmod +x "$work/bin/curl"
 
-# Repo: v1.0.0 plus a squash-merged feature on main => version 1.1.0.
-repo="$work/repo"; mkdir -p "$repo"; git -C "$repo" init -q -b main; cd "$repo" || exit 1
+# Origin: v1.0.0 plus a squash-merged feature on main => version 1.1.0. main
+# also moved while the PR was open. The checkout under test only has main, so
+# the PR heads have to be fetched.
+origin="$work/origin"; mkdir -p "$origin"; git -C "$origin" init -q -b main; cd "$origin" || exit 1
 echo a > f; git add f; git commit -q -m "chore: init"; git tag v1.0.0
-echo b > g; git add g; git commit -q -m "feat: add x" -m "* feat: add x"
-git update-ref refs/remotes/origin/main main
+branch() { # name file content: one commit on top of main; prints its sha
+  git checkout -q -b "$1" main; echo "$3" > "$2"; git add "$2"; git commit -q -m "feat: $1"
+  git rev-parse HEAD; git checkout -q main
+}
+pr_head="$(branch pr g b)"
+other_head="$(branch other h evil)"
+conflict_head="$(branch conflict f theirs)"
+echo moved > f; git commit -q -am "chore: move"
+git merge -q --squash pr >/dev/null 2>&1; git commit -q -m "feat: add x" -m "* feat: add x"
+squash="$(git rev-parse HEAD)"
 tree="$(git rev-parse 'HEAD^{tree}')"; key="build-$tree"
+repo="$work/repo"
+git clone -q --no-local --single-branch --branch main "file://$origin" "$repo"
+cd "$repo" || exit 1
+git cat-file -e "$pr_head^{commit}" 2>/dev/null && bad "setup" "PR head already in the checkout"
 
 artifact() { # id run-id created
   printf '{"id":%s,"name":"x","expired":false,"created_at":"%s","workflow_run":{"id":%s,"head_repository_id":42,"repository_id":42}}' "$1" "$3" "$2"
 }
-run_json() { # path
-  printf '{"conclusion":"success","event":"pull_request","head_branch":"feat/x","path":"%s","head_repository":{"full_name":"zannagh/demo"}}' "$1"
+run_json() { # path [head-sha] [event] [branch]
+  printf '{"conclusion":"success","event":"%s","head_branch":"%s","head_sha":"%s","path":"%s","head_repository":{"full_name":"zannagh/demo"}}' \
+    "${3:-pull_request}" "${4:-feat/x}" "${2-$pr_head}" "$1"
 }
 marker_zip() { # dest marker-json
   local d; d="$(mktemp -d)"; printf '%s' "$2" > "$d/build-reuse.json"; (cd "$d" && zip -q m.zip build-reuse.json); cp "$d/m.zip" "$1"
@@ -73,10 +88,10 @@ new_stub() {
   files_zip "$STUB/zip-20.zip"
 }
 
-restore() { # _ [want_path] [workflow]: runs restore.sh, sets $log and $outputs
+restore() { # _ [want_path] [workflow]; env CALLER_VERSION, EVENTS: runs restore.sh, sets $log and $outputs
   local o="$work/out-$RANDOM"; : > "$o"
   log="$(cd "$repo" && PATH="$work/bin:$PATH" API=https://api.test REPO=zannagh/demo GH_TOKEN=dummy GITHUB_OUTPUT="$o" \
-    RUNNER_TEMP="$work" NAME=build EVENTS=pull_request WORKFLOW="${3-.github/workflows/pr.yml}" WANT_PATH="${2:-}" \
+    RUNNER_TEMP="$work" NAME=build EVENTS="${EVENTS:-pull_request}" CALLER_VERSION="${CALLER_VERSION:-}" WORKFLOW="${3-.github/workflows/pr.yml}" WANT_PATH="${2:-}" \
     PREFIX=v DEFAULT_BRANCH=main "$root/build-reuse/restore.sh" 2>&1)"
   outputs="$(cat "$o")"
 }
@@ -90,6 +105,7 @@ restore x
 want "S3: lint run skipped, older pr run wins (verdict only)" hit true
 want "S3: run id of the pr run" run-id 200
 want "version output" version 1.1.0
+want "matched-version on a hit" matched-version 1.1.0
 
 new_stub files; dest="$work/files-dest"
 restore x "$dest"
@@ -114,6 +130,49 @@ new_stub mismatch
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\",\"version\":\"1.2.0\"}"
 restore x
 want "version mismatch: miss" hit false
+want "no matched-version on a miss" matched-version ""
+
+new_stub caller
+marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\",\"version\":\"2.0.0-beta.3\"}"
+CALLER_VERSION=2.0.0-beta.3 restore x "$work/caller-dest"
+want "caller version: hit" hit true
+want "caller version: version output is the caller's" version 2.0.0-beta.3
+want "caller version: matched-version" matched-version 2.0.0-beta.3
+CALLER_VERSION=2.0.0-beta.4 restore x "$work/caller-miss-dest"
+want "caller version differs: miss" hit false
+new_stub callerbot # the release bot would match (1.1.0), the caller's version does not
+CALLER_VERSION=3.0.0 restore x
+want "caller version replaces the calculator: miss" hit false
+CALLER_VERSION=$'1.1.0\nhit=true' restore x
+want "multi-line caller version: miss" hit false
+
+# head_case NAME HEAD_SHA REASON: the only pr.yml run has HEAD_SHA.
+head_case() {
+  new_stub "$1"; run_json .github/workflows/pr.yml "$2" > "$STUB/run-200.json"
+  restore x
+  want "forged ($1): miss" hit false
+  [[ "$log" == *"Rejected run 200: "*"$3"* ]] && ok "forged ($1): notice" || bad "forged ($1) notice" "$log"
+}
+head_case other-code "$other_head" "does not give the tree"
+head_case conflict "$conflict_head" "does not merge cleanly"
+head_case unfetchable 0123456789012345678901234567890123456789 "cannot fetch"
+head_case no-sha "" "no usable head_sha"
+
+new_stub forged-first; dest="$work/forged-dest"
+printf '{"artifacts":[%s,%s]}' "$(artifact 12 202 2026-12-03T00:00:00Z)" "$(artifact 10 200 2026-12-01T00:00:00Z)" > "$STUB/list-$key.json"
+run_json .github/workflows/pr.yml "$other_head" > "$STUB/run-202.json"
+marker_zip "$STUB/zip-12.zip" "{\"tree\":\"$tree\",\"version\":\"1.1.0\"}"
+restore x "$dest"
+want "forged newest: next candidate wins" run-id 200
+
+new_stub pushed
+run_json .github/workflows/pr.yml "$squash" push main > "$STUB/run-200.json"
+EVENTS=pull_request,push restore x
+want "push marker with the same tree: hit" hit true
+run_json .github/workflows/pr.yml "$other_head" push main > "$STUB/run-200.json"
+EVENTS=pull_request,push restore x
+want "push marker head_sha mismatch: miss" hit false
+[[ "$log" == *"different tree"* ]] && ok "push mismatch: notice" || bad "push notice" "$log"
 
 new_stub noversion
 marker_zip "$STUB/zip-10.zip" "{\"tree\":\"$tree\"}"
