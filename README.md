@@ -433,6 +433,9 @@ unit-tests:
 save:
   needs: [build, unit-tests]
   runs-on: ubuntu-latest
+  permissions:
+    actions: write        # delete what earlier runs of this PR saved
+    contents: read
   steps:
     - uses: actions/checkout@v7
       with:
@@ -451,7 +454,7 @@ save:
 restore:
   runs-on: ubuntu-latest
   permissions:
-    actions: read
+    actions: write        # read to look up the run, write to delete after a hit
     contents: read
     pull-requests: read
   outputs:
@@ -467,11 +470,13 @@ restore:
       with:
         workflow: .github/workflows/pr.yml
         path: dist
+        delete-after-restore: ${{ github.event_name == 'release' }}   # see Storage
     - uses: actions/upload-artifact@v7   # hand the restored output to later jobs
       if: steps.restore.outputs.hit == 'true'
       with:
         name: dist
         path: dist
+        retention-days: 1
 build:
   needs: restore
   if: needs.restore.outputs.hit != 'true'      # skip its test steps if tests-passed is 'true'
@@ -482,6 +487,24 @@ publish:
 ```
 
 See `examples/build-reuse-caller.yml` for the full workflows.
+
+### Storage
+
+GitHub Actions bills artifact storage, so the actions keep as little as they can.
+
+**What is stored.** `save` uploads the marker `<name>-<tree sha>` (a small JSON file) and, with `path` and `version`, the build output `<name>-<tree sha>-files`.
+
+**When it is deleted.**
+
+- By `restore`, after a hit (and after the download, if `path` is set): the used marker and its `-files` artifact. A miss deletes nothing, also when `tests-passed` is `true`.
+- By `save` on `pull_request`, before uploading: what earlier runs of the same workflow saved under the same `name` for this pull request (same head repository and branch, since the pull request was opened), whatever the tree. Only the latest saved state of a pull request is kept.
+- By GitHub, when `retention-days` is over (default 3). This covers everything else, for example pull requests that are closed unmerged. A merge or release later than that misses and builds as usual.
+
+Set `delete-after-restore: false` when the same build is restored more than once: by several jobs (a matrix), or by `push` to `main` and later by `release`. For the latter, `${{ github.event_name == 'release' }}` keeps the artifacts on `main` and lets the release run delete them. After a deletion, re-running the restore job misses and runs the full build.
+
+**Permissions.** `restore` needs `actions: read` and `pull-requests: read`. Deleting, in `restore` and in `save`, needs `actions: write` (which includes read). A failed deletion never fails the job: without `actions: write` a warning says so, other errors log a notice, and the artifacts stay until they expire. Pull requests from forks get a read-only token, so their older artifacts are only removed by retention.
+
+Artifacts you upload yourself, such as the `dist` hand-over above, are not touched; give them a short `retention-days`.
 
 ### `build-reuse/expected-version`
 
@@ -505,13 +528,14 @@ Use it as the last PR job (`needs:` the build and all test jobs).
 | `version` | empty | The version the output was built with (your own, or from `expected-version`), recorded in the marker. Empty records none and uploads no output (verdict only) |
 | `needs` | empty | `${{ toJSON(needs) }}`; the passed jobs are recorded in the marker |
 | `name` | `build` | Artifact name prefix |
-| `retention-days` | `7` | Days to keep the artifacts |
+| `retention-days` | `3` | Days to keep the artifacts |
+| `token` | `github.token` | Token with `actions: write`, to delete superseded artifacts (see Storage) |
 
 Output: `key`.
 
 ### `build-reuse/restore`
 
-Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **Required job permissions: `actions: read` and `pull-requests: read`** (plus `contents: read` for the checkout). Without `actions: read` no saved run can be looked up; without `pull-requests: read` no pull request build is accepted, and a warning says so. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
+Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **Required job permissions: `actions: read` and `pull-requests: read`** (plus `contents: read` for the checkout; `actions: write` to delete the used artifacts, see Storage). Without `actions: read` no saved run can be looked up; without `pull-requests: read` no pull request build is accepted, and a warning says so. It looks up a non-expired artifact `<name>-<tree sha>` through the REST API and accepts it only if its run concluded `success`, was a `pull_request` run, and its head repository is this repository (fork PRs never seed `main`). It then checks the saving run's head commit (below) and the marker: same tree, and if the marker records a version, the same version as the `version` input or, without it, as computed here.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -521,7 +545,8 @@ Run it on push to `main` and on `release` after a `fetch-depth: 0` checkout. **R
 | `name` | `build` | Same prefix as in `save` |
 | `tag-prefix` | `v` | Prefix of release tags, to compute the version |
 | `accept-events` | `pull_request` | Comma separated events the saving run may have had. A `push` run only counts when it ran on the default branch |
-| `token` | `github.token` | Token with `actions: read` and `pull-requests: read` |
+| `delete-after-restore` | `true` | Delete the used marker and output after a hit. Needs `actions: write` |
+| `token` | `github.token` | Token with `actions: read` and `pull-requests: read` (`actions: write` to delete) |
 
 | Output | Meaning |
 |---|---|

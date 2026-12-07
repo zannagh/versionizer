@@ -42,8 +42,16 @@ inputs:
     description: Prefix of release tags, used to compute the version
     required: false
     default: v
+  delete-after-restore:
+    description: >
+      'true' deletes the reused marker and output artifacts after a hit. Set it
+      to 'false' if another job or a later run (for example on release) restores
+      the same build again. Deleting needs actions: write; without it the job
+      only warns.
+    required: false
+    default: 'true'
   token:
-    description: Token with actions and pull-requests read access
+    description: Token with actions and pull-requests read access (actions write to delete)
     required: false
     default: ${{ github.token }}
 
@@ -86,6 +94,7 @@ runs:
         WANT_PATH: ${{ inputs.path }}
         PREFIX: ${{ inputs.tag-prefix }}
         CALLER_VERSION: ${{ inputs.version }}
+        DELETE_AFTER: ${{ inputs.delete-after-restore }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}

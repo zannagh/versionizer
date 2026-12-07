@@ -5,6 +5,8 @@ description: >
   version, run id, passed jobs) so build-reuse/restore can skip the
   build and tests on main and release. Optionally also uploads the build output
   as '<name>-<tree sha>-files'. Without path it saves only the test verdict.
+  On pull_request it first deletes what earlier runs of this workflow saved for
+  the same pull request (needs actions: write; without it the job only warns).
 
 inputs:
   path:
@@ -32,7 +34,11 @@ inputs:
   retention-days:
     description: Days to keep the artifact
     required: false
-    default: '7'
+    default: '3'
+  token:
+    description: Token with actions write access, to delete superseded artifacts
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   key:
@@ -62,6 +68,23 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         "$ACTION_PATH/../write-marker.sh" "$RUNNER_TEMP/build-reuse-marker/build-reuse.json" "$NEEDS" "$VERSION"
+
+    - name: Delete superseded artifacts
+      if: github.event_name == 'pull_request'
+      continue-on-error: true
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        HEAD_BRANCH: ${{ github.head_ref }}
+        HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_CREATED: ${{ github.event.pull_request.created_at }}
+        RUN_ID: ${{ github.run_id }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        API: ${{ github.api_url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "$ACTION_PATH/../cleanup-superseded.sh"
 
     - name: Upload marker
       uses: actions/upload-artifact@v7

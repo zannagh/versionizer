@@ -29,6 +29,9 @@ jobs:
     # Last job: only runs when the build and every test job passed.
     needs: [build, unit-tests]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write              # delete what earlier runs of this PR saved
     steps:
       - uses: actions/checkout@v7   # the same merge ref the tests ran on
         with:
@@ -59,7 +62,7 @@ jobs:
 #     runs-on: ubuntu-latest
 #     permissions:
 #       contents: read
-#       actions: read              # needed to look up the PR run
+#       actions: write             # look up the PR run, delete the used artifacts
 #       pull-requests: read        # needed to check the PR's base branch
 #     outputs:
 #       hit: ${{ steps.restore.outputs.hit }}
@@ -74,11 +77,17 @@ jobs:
 #         with:
 #           workflow: .github/workflows/pr.yml
 #           path: dist
+#           # Keep the artifacts on push so the release run can restore them
+#           # again; the release run deletes them. Drop this line if no release
+#           # run follows: no release trigger, or releases created with
+#           # GITHUB_TOKEN (like the release bot's), which start none.
+#           delete-after-restore: ${{ github.event_name == 'release' }}
 #       - uses: actions/upload-artifact@v7
 #         if: steps.restore.outputs.hit == 'true'
 #         with:
 #           name: dist
 #           path: dist
+#           retention-days: 1
 #
 #   build:
 #     needs: restore
@@ -95,6 +104,7 @@ jobs:
 #         with:
 #           name: dist
 #           path: dist
+#           retention-days: 1
 #
 #   publish:
 #     needs: [restore, build]

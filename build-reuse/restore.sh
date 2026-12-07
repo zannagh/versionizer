@@ -2,14 +2,18 @@
 # Implements build-reuse/restore. Never fails; writes outputs to $GITHUB_OUTPUT.
 # Env: NAME EVENTS WORKFLOW WANT_PATH PREFIX DEFAULT_BRANCH REPO API GH_TOKEN
 #      GITHUB_OUTPUT RUNNER_TEMP, optional CALLER_VERSION (the version the caller
-#      builds HEAD with; replaces the release bot calculation)
+#      builds HEAD with; replaces the release bot calculation) and DELETE_AFTER
+#      ('true', the default, deletes the reused artifacts after a hit)
 # Run in the checked out repository (full history and tags). Needs curl, jq, unzip.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 sel="$here/select-artifact.sh"
+# shellcheck source=build-reuse/cleanup-lib.sh
+. "$here/cleanup-lib.sh"
 last="no usable run"
 matched=""
+used_files=""
 passed="false"
 warned=""
 errors="$(mktemp)"
@@ -101,6 +105,21 @@ try_candidate() {
   [ -n "$WANT_PATH" ] || return 0
   files_id="$(list "$key-files" | "$sel" files-artifact "$run_id" 2>&1)" || { last="$files_id"; return 1; }
   fetch_zip "$files_id" "$WANT_PATH" || { last="output download failed"; return 1; }
+  used_files="$files_id"
+}
+
+# discard_used RUN_ID MARKER_ID: delete the reused marker and its output.
+discard_used() {
+  local listing
+  if [ -z "$used_files" ]; then # verdict only: there may be output we did not fetch
+    if listing="$(list "$key-files" 2>"$errors")"; then
+      used_files="$(printf '%s' "$listing" | "$sel" files-artifact "$1" 2>/dev/null)" || used_files=""
+    else
+      cleanup_failed "Looking up $key-files" "$errors"
+    fi
+  fi
+  # shellcheck disable=SC2086
+  delete_artifacts $used_files "$2"
 }
 
 [ -n "$WORKFLOW" ] || miss "input workflow is required (the PR workflow file that runs build-reuse/save)"
@@ -126,6 +145,7 @@ while read -r run_id art_id; do
     echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
     echo "matched-version=$matched" >> "$GITHUB_OUTPUT"
     echo "tests-passed=true" >> "$GITHUB_OUTPUT"
+    [ "${DELETE_AFTER-true}" != true ] || discard_used "$run_id" "$art_id"
     exit 0
   fi
 done <<< "$cands"
