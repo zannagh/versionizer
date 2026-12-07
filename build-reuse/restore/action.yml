@@ -1,10 +1,10 @@
 name: Restore reused build
 description: >
-  For push-to-main and release runs (checkout with fetch-depth: 0). Computes the
-  version the release bot gives this commit, then looks for the artifact that a
-  green pull request run saved for the same tree with build-reuse/save. hit is
-  true only if the tree and the recorded version both match, so no restored
-  binary carries a version other than the one computed here. Never fails the
+  For push-to-main and release runs (checkout with fetch-depth: 0). Looks for
+  the artifact that a green pull request run saved for the same tree with
+  build-reuse/save. hit is true only if the saving run's head commit leads to
+  this tree and the recorded version (if any) equals the version input or,
+  without it, the version the release bot gives this commit. Never fails the
   job: on a miss or an API error hit is 'false' and a notice says why.
 
 inputs:
@@ -21,6 +21,13 @@ inputs:
       if its download fails the next candidate is tried.
     required: false
     default: ''
+  version:
+    description: >
+      The version you build this commit with, if you version it yourself (for
+      example with GitVersion). The saved version must equal it exactly. Empty
+      uses the release bot's calculation.
+    required: false
+    default: ''
   name:
     description: Artifact name prefix, same as the one given to build-reuse/save
     required: false
@@ -35,8 +42,16 @@ inputs:
     description: Prefix of release tags, used to compute the version
     required: false
     default: v
+  delete-after-restore:
+    description: >
+      'true' deletes the reused marker and output artifacts after a hit. Set it
+      to 'false' if another job or a later run (for example on release) restores
+      the same build again. Deleting needs actions: write; without it the job
+      only warns.
+    required: false
+    default: 'true'
   token:
-    description: Token with actions read access
+    description: Token with actions and pull-requests read access (actions write to delete)
     required: false
     default: ${{ github.token }}
 
@@ -44,6 +59,12 @@ outputs:
   hit:
     description: 'true if a build was found and downloaded, else false'
     value: ${{ steps.restore.outputs.hit }}
+  tests-passed:
+    description: >
+      'true' if a trusted green run exists for this tree, even when hit is false
+      because its version differs or it saved no usable output: skip the tests,
+      but build.
+    value: ${{ steps.restore.outputs.tests-passed }}
   run-id:
     description: Id of the workflow run the build came from (empty on a miss)
     value: ${{ steps.restore.outputs.run-id }}
@@ -51,8 +72,14 @@ outputs:
     description: Artifact name that was looked up, '<name>-<tree sha>'
     value: ${{ steps.restore.outputs.key }}
   version:
-    description: Version the release bot computes for this commit (empty if none)
+    description: >
+      Version the saved build was compared against: the version input, or else
+      the release bot's version for this commit (empty if none). Do not build
+      with it if you version the commit yourself.
     value: ${{ steps.restore.outputs.version }}
+  matched-version:
+    description: Version recorded by the reused run. Empty on a miss or a verdict-only save.
+    value: ${{ steps.restore.outputs.matched-version }}
 
 runs:
   using: composite
@@ -66,6 +93,8 @@ runs:
         WORKFLOW: ${{ inputs.workflow }}
         WANT_PATH: ${{ inputs.path }}
         PREFIX: ${{ inputs.tag-prefix }}
+        CALLER_VERSION: ${{ inputs.version }}
+        DELETE_AFTER: ${{ inputs.delete-after-restore }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}

@@ -2,21 +2,25 @@ name: Save build for reuse
 description: >
   Last job of a pull request workflow (needs: build and all test jobs). Uploads
   a marker artifact '<name>-<tree sha>' holding build-reuse.json (tree sha,
-  expected version, run id, passed jobs) so build-reuse/restore can skip the
+  version, run id, passed jobs) so build-reuse/restore can skip the
   build and tests on main and release. Optionally also uploads the build output
   as '<name>-<tree sha>-files'. Without path it saves only the test verdict.
+  On pull_request it first deletes what earlier runs of this workflow saved for
+  the same pull request (needs actions: write; without it the job only warns).
 
 inputs:
   path:
     description: >
       Optional files or directories to upload, one per line. Build them with the
-      version from build-reuse/expected-version. Empty saves only the verdict.
+      version given as the version input. Empty, or an empty version, saves only
+      the verdict.
     required: false
     default: ''
   version:
     description: >
-      Version main is expected to get (output of build-reuse/expected-version).
-      Restore only reuses the build if main computes the same version.
+      Version the saved output was built with: your own, or the output of
+      build-reuse/expected-version. Restore only reuses the build for the same
+      version. Empty records none (verdict only).
     required: false
     default: ''
   needs:
@@ -30,7 +34,11 @@ inputs:
   retention-days:
     description: Days to keep the artifact
     required: false
-    default: '7'
+    default: '3'
+  token:
+    description: Token with actions write access, to delete superseded artifacts
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   key:
@@ -61,6 +69,23 @@ runs:
       run: |
         "$ACTION_PATH/../write-marker.sh" "$RUNNER_TEMP/build-reuse-marker/build-reuse.json" "$NEEDS" "$VERSION"
 
+    - name: Delete superseded artifacts
+      if: github.event_name == 'pull_request'
+      continue-on-error: true
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        HEAD_BRANCH: ${{ github.head_ref }}
+        HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_CREATED: ${{ github.event.pull_request.created_at }}
+        RUN_ID: ${{ github.run_id }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        API: ${{ github.api_url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "$ACTION_PATH/../cleanup-superseded.sh"
+
     - name: Upload marker
       uses: actions/upload-artifact@v7
       with:
@@ -70,8 +95,14 @@ runs:
         if-no-files-found: error
         overwrite: true
 
+    - name: Skip output without a version
+      if: inputs.path != '' && inputs.version == ''
+      shell: bash
+      run: |
+        echo "::warning title=build-reuse::No version given, so no build output is saved, only the test verdict."
+
     - name: Upload build output
-      if: inputs.path != ''
+      if: inputs.path != '' && inputs.version != ''
       uses: actions/upload-artifact@v7
       with:
         name: ${{ steps.key.outputs.key }}-files

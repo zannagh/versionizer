@@ -144,9 +144,33 @@ test_strict() {
   # B1: expected-version fails loudly outside a PR checkout.
   new_pr_repo v7 "feat: x"
   expect "B1: expected-version fails without PR head" 1 "not found" "$root/build-reuse/expected-version.sh" --base main --title "feat: x"
+  new_pr_repo v8 "Add the thing"
+  expect "expected: non-conventional title fails" 1 "cannot compute a version" "$root/build-reuse/expected-version.sh" --base main --head pr --title "Add the thing"
+  expect "expected: unknown type fails" 1 "cannot compute a version" "$root/build-reuse/expected-version.sh" --base main --head pr --title "Update: the thing"
+  vexpect "expected: failure prints no version" "$(expected 'Add the thing' 2>/dev/null)" ""
+  [ "$(git worktree list | wc -l | tr -d ' ')" = 1 ] && ok "expected removes its worktree on failure" || bad "worktree" "left over"
+  new_pr_repo v9 "feat: x"
+  vexpect "expected: releasable bullet computes despite the title" "$(expected 'Add the thing')" 1.1.0
+  step_case "soft: non-conventional title does not fail" "Add the thing" ""
+  [[ "$step_log" == *"::warning"* ]] && ok "soft: warns" || bad "soft warning" "$step_log"
+  step_case "soft: computable title" "feat: x" 1.1.0
+  [[ "$step_log" != *"::warning"* ]] && ok "soft: no warning when computed" || bad "soft warning" "$step_log"
+  grep -q "if: inputs.path != '' && inputs.version != ''" "$root/build-reuse/save/action.yml" \
+    && ok "soft: save uploads no files without a version" || bad "save condition" "missing"
   # S4: both uploads overwrite on re-run.
   [ "$(grep -c 'overwrite: true' "$root/build-reuse/save/action.yml")" = 2 ] && ok "S4: uploads overwrite" || bad "S4" "overwrite missing"
   cd "$root" || exit 1
+}
+
+# step_case NAME TITLE VERSION: run the action step in a PR merge checkout.
+step_case() {
+  local o="$work/step-out"; : > "$o"
+  new_pr_repo "step-$RANDOM$RANDOM" "Add the thing"
+  if [ "$2" = "feat: x" ]; then git commit -q --allow-empty -m "feat: x"; fi
+  git update-ref refs/remotes/origin/main main
+  git checkout -q --detach main; git merge -q --no-ff pr -m merge
+  step_log="$(BASE=main TITLE="$2" PREFIX=v GITHUB_OUTPUT="$o" "$root/build-reuse/expected-version-step.sh" 2>&1)" \
+    && [ "$(cat "$o")" = "version=$3" ] && ok "$1" || bad "$1" "$(cat "$o") $step_log"
 }
 
 test_head_branch() { # S1
@@ -181,6 +205,22 @@ expect "S3: lint workflow rejected"  1 "workflow .github/workflows/lint.yml" run
 expect "nit: empty repo id is an API error, not a fork" 1 "repository id missing" cand_noid
 expect "files artifact of run"       0 "2"                    filesart 111
 expect "files artifact missing"      1 "not found"            filesart 999
+pulls() { "$sel" check-pulls main < "$fx/$1"; }
+runprs() { printf '{"conclusion":"success","event":"pull_request","head_repository":{"full_name":"zannagh/demo"},"pull_requests":[{"base":{"ref":"%s"}}]}' "$1" \
+  | "$sel" check-run zannagh/demo --default-branch main; }
+events() { printf '[{"event":"%s"}]' "$1" | "$sel" check-events; }
+expect "base: only into default"     0 "7"                    pulls pulls-default.json
+expect "base: empty list"            1 "no pull request"      pulls pulls-empty.json
+expect "base: non-default base"      1 "#8 into evil"         pulls pulls-other-base.json
+expect "base: mixed bases"           1 "#8 into evil"         pulls pulls-mixed.json
+named() { "$sel" check-pulls main --allow-empty < "$fx/$1"; }
+expect "branch: empty list is fine"  0 ""                     named pulls-empty.json
+expect "branch: non-default base"    1 "#8 into evil"         named pulls-mixed.json
+expect "base: run lists default"     0 ""                     runprs main
+expect "base: run lists another"     1 "another branch"       runprs evil
+expect "base: unchanged"             0 "1"                    events merged
+expect "base: retargeted"            1 "was changed"          events base_ref_changed
+expect "base: auto retargeted"       1 "was changed"          events automatic_base_change_succeeded
 expect "fork head repository"        1 "fork"                 runchk run-fork.json
 expect "API error (run)"             1 "Bad credentials"      runchk api-error.json
 expect "garbage input"               1 "not JSON"             garbage

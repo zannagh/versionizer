@@ -2,6 +2,9 @@
 # .github/workflows/. A green PR run builds a second time with the version main
 # will get after the merge and saves it; main and release reuse that build and
 # skip build and tests only if the tree and the version both match.
+# This is the release-bot mode. If you version the code yourself, pass your
+# version to save AND restore as `version`, and build with exactly that value
+# (see the README: counter-based versions will almost always miss).
 # Replace ./build.sh and ./test.sh with your own commands.
 
 # ---- .github/workflows/pr.yml ------------------------------------------
@@ -26,6 +29,9 @@ jobs:
     # Last job: only runs when the build and every test job passed.
     needs: [build, unit-tests]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write              # delete what earlier runs of this PR saved
     steps:
       - uses: actions/checkout@v7   # the same merge ref the tests ran on
         with:
@@ -33,6 +39,7 @@ jobs:
       - id: expected
         uses: zannagh/versionizer/build-reuse/expected-version@v3
       - name: Build again with the version main will get
+        if: steps.expected.outputs.version != ''   # else only the verdict is saved
         run: ./build.sh --version "${{ steps.expected.outputs.version }}" --out dist
       - uses: zannagh/versionizer/build-reuse/save@v3
         with:
@@ -40,7 +47,7 @@ jobs:
           version: ${{ steps.expected.outputs.version }}
           needs: ${{ toJSON(needs) }}
       # Verdict only (skip tests on main, still build and pack there):
-      # drop the build step and `path`/`version`.
+      # drop expected-version, the build step and `path`/`version`.
 
 # ---- .github/workflows/main.yml ----------------------------------------
 # name: Main
@@ -55,24 +62,32 @@ jobs:
 #     runs-on: ubuntu-latest
 #     permissions:
 #       contents: read
-#       actions: read              # needed to look up the PR run
+#       actions: write             # look up the PR run, delete the used artifacts
+#       pull-requests: read        # needed to check the PR's base branch
 #     outputs:
 #       hit: ${{ steps.restore.outputs.hit }}
 #       version: ${{ steps.restore.outputs.version }}
+#       tests-passed: ${{ steps.restore.outputs.tests-passed }}
 #     steps:
 #       - uses: actions/checkout@v7
 #         with:
-#           fetch-depth: 0
+#           fetch-depth: 0       # restore also checks the PR head against this history
 #       - id: restore
 #         uses: zannagh/versionizer/build-reuse/restore@v3
 #         with:
 #           workflow: .github/workflows/pr.yml
 #           path: dist
+#           # Keep the artifacts on push so the release run can restore them
+#           # again; the release run deletes them. Drop this line if no release
+#           # run follows: no release trigger, or releases created with
+#           # GITHUB_TOKEN (like the release bot's), which start none.
+#           delete-after-restore: ${{ github.event_name == 'release' }}
 #       - uses: actions/upload-artifact@v7
 #         if: steps.restore.outputs.hit == 'true'
 #         with:
 #           name: dist
 #           path: dist
+#           retention-days: 1
 #
 #   build:
 #     needs: restore
@@ -84,10 +99,12 @@ jobs:
 #           fetch-depth: 0
 #       - run: ./build.sh --version "${{ needs.restore.outputs.version }}" --out dist
 #       - run: ./test.sh
+#         if: needs.restore.outputs.tests-passed != 'true'
 #       - uses: actions/upload-artifact@v7
 #         with:
 #           name: dist
 #           path: dist
+#           retention-days: 1
 #
 #   publish:
 #     needs: [restore, build]

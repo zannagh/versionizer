@@ -3,7 +3,9 @@ description: >
   In a pull request run: the version the release bot will compute for main after
   this PR is squash-merged (base branch plus one squash commit titled like the
   PR, with the PR's commit subjects as bullets). Build with it, then pass it to
-  build-reuse/save. Needs a checkout with fetch-depth: 0; fails if the version cannot be computed.
+  build-reuse/save. Needs a checkout with fetch-depth: 0. Never fails the job:
+  if the version cannot be computed (for example a title that is not a
+  conventional commit) it warns and the version output is empty.
 
 inputs:
   base-ref:
@@ -21,7 +23,7 @@ inputs:
 
 outputs:
   version:
-    description: Expected version on main, empty if the merge would not release
+    description: Expected version on main, empty if the merge would not release or it cannot be computed
     value: ${{ steps.calc.outputs.version }}
 
 runs:
@@ -36,10 +38,4 @@ runs:
         PREFIX: ${{ inputs.tag-prefix }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        git fetch --no-tags -q origin "+refs/heads/$BASE:refs/remotes/origin/$BASE" || true
-        # Fails the step on error (shallow checkout, not a PR run): an empty
-        # version below always means "this merge would not release".
-        out="$("$ACTION_PATH/../expected-version.sh" --base "origin/$BASE" --title "$TITLE" --prefix "$PREFIX")"
-        version="$(printf '%s\n' "$out" | sed -n 's/^version=//p')"
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-        echo "Expected version after merge: ${version:-none}"
+        "$ACTION_PATH/../expected-version-step.sh"
