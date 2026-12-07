@@ -57,6 +57,7 @@ want "multi-line caller version: miss" hit false
 # head_case NAME HEAD_SHA REASON: the only pr.yml run has HEAD_SHA.
 head_case() {
   new_stub "$1"; run_json .github/workflows/pr.yml "$2" > "$STUB/run-200.json"
+  stub_pulls pulls-default.json pulls.json "$2" # its pull request has that head
   restore x
   want "forged ($1): miss" hit false
   [[ "$log" == *"Rejected run 200: "*"$3"* ]] && ok "forged ($1): notice" || bad "forged ($1) notice" "$log"
@@ -69,9 +70,12 @@ head_case no-sha "" "head commit, head branch or default branch unknown"
 new_stub forged-first; dest="$work/forged-dest"
 printf '{"artifacts":[%s,%s]}' "$(artifact 12 202 2026-12-03T00:00:00Z)" "$(artifact 10 200 2026-12-01T00:00:00Z)" > "$STUB/list-$key.json"
 run_json .github/workflows/pr.yml "$other_head" > "$STUB/run-202.json"
+stub_pulls pulls-default.json forged.json "$other_head" # both heads have a pull request
+jq -s add "$STUB/pulls.json" "$STUB/forged.json" > "$STUB/both.json"; mv "$STUB/both.json" "$STUB/pulls.json"
 marker_zip "$STUB/zip-12.zip" "{\"tree\":\"$tree\",\"version\":\"1.1.0\"}"
 restore x "$dest"
 want "forged newest: next candidate wins" run-id 200
+[[ "$log" == *"Rejected run 202: "*"does not give the tree"* ]] && ok "forged newest: rejected by the head check" || bad "forged newest notice" "$log"
 
 new_stub pushed
 run_json .github/workflows/pr.yml "$squash" push main > "$STUB/run-200.json"
@@ -102,9 +106,9 @@ base_case() {
   want "base ($1): tests not skipped" tests-passed false
   [[ "$log" == *"Rejected run 200: "*"$2"* ]] && ok "base ($1): notice" || bad "base ($1) notice" "$log"
 }
-new_stub base-other; cp "$fx/pulls-other-base.json" "$STUB/pulls.json"
+new_stub base-other; stub_pulls pulls-other-base.json
 base_case other "#8 into evil"
-new_stub base-mixed; cp "$fx/pulls-mixed.json" "$STUB/pulls.json"
+new_stub base-mixed; stub_pulls pulls-mixed.json
 base_case mixed "#8 into evil"
 new_stub base-none; cp "$fx/pulls-empty.json" "$STUB/pulls.json"
 base_case none "no pull request"
@@ -119,7 +123,7 @@ base_case forbidden-events "pull-requests: read"
 [[ "$log" == *"::warning"* ]] && ok "403 on events: warns" || bad "403 events warning" "$log"
 new_stub base-moved; echo '[{"event":"base_ref_changed"}]' > "$STUB/events-7.json"
 base_case retargeted "was changed"
-new_stub branch-side; cp "$fx/pulls-mixed.json" "$STUB/branch-pulls.json" # commit list is clean
+new_stub branch-side; stub_pulls pulls-mixed.json branch-pulls.json # commit list is clean
 base_case side-branch "#8 into evil"
 new_stub branch-moved # a closed PR of the branch that was retargeted to main
 printf '[{"number":9,"base":{"ref":"main"}}]' > "$STUB/branch-pulls.json"
@@ -136,6 +140,23 @@ new_stub base-ok
 restore x
 want "base: default branch PR hits" hit true
 want "base: hit means tests passed" tests-passed true
+new_stub stacked # #414 is stacked on #413's branch, so it contains the commit
+stub_pulls pulls-stacked.json
+echo '[{"event":"merged"}]' > "$STUB/events-413.json"
+echo '[{"event":"base_ref_changed"}]' > "$STUB/events-414.json"
+restore x
+want "stacked PR on top: hit" hit true
+! grep -q '/issues/414/events' "$STUB/requests" && ok "stacked PR: its events are not looked up" || bad "stacked events" "$(cat "$STUB/requests")"
+new_stub side-same-head; stub_pulls pulls-side-branch.json # branch lookup is clean
+echo '[{"event":"merged"}]' > "$STUB/events-413.json"
+base_case side-same-head "#415 into evil"
+new_stub contains-only; stub_pulls pulls-contains-only.json
+base_case contains-only "no pull request"
+new_stub fork-same-head; stub_pulls pulls-fork.json
+restore x
+want "fork PR with the same head: ignored" hit true
+new_stub fork-only; stub_pulls pulls-fork-only.json
+base_case fork-only "no pull request"
 new_stub othertree; marker_zip "$STUB/zip-10.zip" '{"tree":"0000","version":"1.1.0"}'
 restore x
 want "other tree in marker: tests not skipped" tests-passed false

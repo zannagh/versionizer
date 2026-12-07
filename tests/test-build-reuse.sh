@@ -205,7 +205,7 @@ expect "S3: lint workflow rejected"  1 "workflow .github/workflows/lint.yml" run
 expect "nit: empty repo id is an API error, not a fork" 1 "repository id missing" cand_noid
 expect "files artifact of run"       0 "2"                    filesart 111
 expect "files artifact missing"      1 "not found"            filesart 999
-pulls() { "$sel" check-pulls main < "$fx/$1"; }
+pulls() { "$sel" check-pulls main --head @HEAD@ "${2:-zannagh/demo}" < "$fx/$1"; }
 runprs() { printf '{"conclusion":"success","event":"pull_request","head_repository":{"full_name":"zannagh/demo"},"pull_requests":[{"base":{"ref":"%s"}}]}' "$1" \
   | "$sel" check-run zannagh/demo --default-branch main; }
 events() { printf '[{"event":"%s"}]' "$1" | "$sel" check-events; }
@@ -213,6 +213,12 @@ expect "base: only into default"     0 "7"                    pulls pulls-defaul
 expect "base: empty list"            1 "no pull request"      pulls pulls-empty.json
 expect "base: non-default base"      1 "#8 into evil"         pulls pulls-other-base.json
 expect "base: mixed bases"           1 "#8 into evil"         pulls pulls-mixed.json
+expect "base: stacked PR ignored"    0 "413"                  pulls pulls-stacked.json
+expect "base: same head, other base" 1 "#415 into evil"       pulls pulls-side-branch.json
+expect "base: only contains commit"  1 "no pull request"      pulls pulls-contains-only.json
+expect "base: fork PR ignored"       0 "7"                    pulls pulls-fork.json
+expect "base: only a fork PR"        1 "no pull request"      pulls pulls-fork-only.json
+expect "base: repo case ignored"     0 "7"                    pulls pulls-default.json Zannagh/Demo
 named() { "$sel" check-pulls main --allow-empty < "$fx/$1"; }
 expect "branch: empty list is fine"  0 ""                     named pulls-empty.json
 expect "branch: non-default base"    1 "#8 into evil"         named pulls-mixed.json

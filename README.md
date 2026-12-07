@@ -387,7 +387,15 @@ The release is created with `GITHUB_TOKEN`, so it does not start `release: publi
 
 `build-reuse/*` lets push-to-main and release runs skip the build and the tests when the PR run already did both successfully for the very same code **and** the very same version.
 
-**Merges need not wait for optional jobs, only for the `save` job.** `restore` requires the job that ran `build-reuse/save` to have succeeded; the rest of the run may still be running, or may have failed or been cancelled. So `save` must `needs:` every job whose result should gate reuse, and must not run when one of them failed (no `if: always()` or `!cancelled()` on it).
+**Merges need not wait for optional jobs, only for the `save` job.** `restore` requires the job that ran `build-reuse/save` to have succeeded; the rest of the run may still be running, or may have failed or been cancelled. So `save` must `needs:` every job whose result should gate reuse, and must not run when one of them failed (never a bare `if: always()` or `!cancelled()` on it).
+
+If `save` needs a job that is skipped on pull requests, it inherits the skip and saves nothing. Give it a condition that checks every `needs.<job>.result` explicitly:
+
+```yaml
+save:
+  needs: [build, e2e]     # e2e is skipped on pull requests
+  if: ${{ !cancelled() && needs.build.result == 'success' && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
+```
 
 Pick one of three modes, depending on where your version comes from:
 
@@ -571,9 +579,9 @@ The checks per candidate run (newest first, at most 5): run of the given workflo
 - credentials for `git fetch` (the checkout default `persist-credentials: true`),
 - git 2.38 or newer.
 
-**Base branch check.** A pull request into some other branch runs the workflow as merged with that branch, which may have been changed there. So a `pull_request` run counts only if both hold: GitHub lists at least one pull request for its head commit (`GET /repos/{repo}/commits/{head_sha}/pulls`), all of them into the default branch; and no pull request from its head branch name, closed ones included, targets another branch. A pull request in either list whose base was ever changed rejects the run too. Stacked pull requests and reused branch names can therefore miss; they then build as usual. Limit: the commit list holds open and merged pull requests only, and the other lookup goes by branch name. Someone with write access to the repository who reuses a head commit for a second pull request into another branch, closes it unmerged and gets its branch name out of that lookup (for example by renaming) is not detected.
+**Base branch check.** A pull request into some other branch runs the workflow as merged with that branch, which may have been changed there. So a `pull_request` run counts only if both hold: at least one pull request of this repository has the run's head commit as its head, and all such pull requests go into the default branch; and no pull request from its head branch name, closed ones included, targets another branch. The first list is taken from `GET /repos/{repo}/commits/{head_sha}/pulls`; pull requests that merely contain the commit, such as ones stacked on top of it, and pull requests from forks are ignored there. A pull request that counts and whose base was ever changed rejects the run too. A pull request that is itself stacked on another branch, a reused branch name or a pull request that got more commits after the saving run can therefore miss; they then build as usual. Limit: the commit lookup holds open and merged pull requests only, and the other lookup goes by branch name. Someone with write access to the repository who reuses a head commit for a second pull request into another branch, closes it unmerged or pushes more commits to it, and gets its branch name out of that lookup (for example by renaming) is not detected.
 
-It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build.
+It never fails the job: on a miss or an API error `hit` is `false` and a notice says why, so the caller runs the full build. `continue-on-error` on the restore step is therefore optional.
 
 The `release` event works the same way with the tagged commit's tree and tag. A push-to-main run may also call `save` after its own green build so a release after a non-PR push still hits; give the release job `accept-events: pull_request,push` for that. The selection logic is `build-reuse/select-artifact.sh`, tested by `tests/test-build-reuse.sh`.
 
