@@ -176,8 +176,13 @@ jobs:
   create-prerelease:
     name: Create GitHub Prerelease
     runs-on: ubuntu-24.04
-    needs: [analyze, pack, changelog]
+    needs: [analyze, pack, changelog, release]
+    # The release bot job is skipped outside pushes, so check results explicitly.
     if: |
+      !cancelled() &&
+      needs.pack.result == 'success' &&
+      needs.changelog.result == 'success' &&
+      needs.release.outputs.released != 'true' &&
       needs.analyze.outputs.should_release == 'true' &&
       needs.analyze.outputs.is_manual_release != 'true'
     permissions:
@@ -365,8 +370,10 @@ jobs:
   publish-nuget:
     name: Publish to GitHub Packages
     runs-on: ubuntu-24.04
-    needs: [analyze, pack]
+    needs: [analyze, pack, release]
     if: |
+      !cancelled() &&
+      needs.release.outputs.released != 'true' &&
       needs.analyze.outputs.should_release == 'true' &&
       needs.pack.result == 'success'
     permissions:
