@@ -1,0 +1,229 @@
+name: Apple iOS TestFlight
+
+# Reusable workflow: archive an iOS app with Xcode cloud signing (App Store
+# Connect API key), export it and, with upload: true, upload it to TestFlight.
+# upload: false is a dry run (archive and export only).
+# Refuses pull_request* events and forks. Callers need `contents: read`.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as a JSON string, e.g. "macos-15" or ["self-hosted","macOS"]'
+        type: string
+        required: true
+      environment:
+        description: 'GitHub environment the job binds to; its secrets are used'
+        type: string
+        required: true
+      scheme:
+        description: 'Xcode scheme to archive'
+        type: string
+        required: true
+      project:
+        description: 'Path to the .xcodeproj (set this or workspace)'
+        type: string
+        required: false
+        default: ''
+      workspace:
+        description: 'Path to the .xcworkspace (set this or project)'
+        type: string
+        required: false
+        default: ''
+      configuration:
+        description: 'Build configuration'
+        type: string
+        required: false
+        default: 'Release'
+      export-method:
+        description: 'app-store-connect, release-testing or enterprise; upload needs app-store-connect'
+        type: string
+        required: false
+        default: 'app-store-connect'
+      xcode-version:
+        description: 'Empty: runner default. A path (/Applications/Xcode.app) or a version (/Applications/Xcode_<v>.app)'
+        type: string
+        required: false
+        default: ''
+      build-number:
+        description: 'CFBundleVersion, e.g. 42 or 1.2.42; set as CURRENT_PROJECT_VERSION'
+        type: string
+        required: true
+      team-id:
+        description: 'Apple team ID (optional if the project sets DEVELOPMENT_TEAM)'
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: 'Directory containing the project or workspace'
+        type: string
+        required: false
+        default: '.'
+      upload:
+        description: 'true uploads to TestFlight; false archives and exports only'
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      ASC_KEY_ID:
+        description: 'App Store Connect API key ID'
+        required: true
+      ASC_ISSUER_ID:
+        description: 'App Store Connect API issuer ID'
+        required: true
+      ASC_KEY_P8:
+        description: 'Base64 of the App Store Connect API key (.p8)'
+        required: true
+
+jobs:
+  testflight:
+    name: TestFlight
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Refuse untrusted triggers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request*)
+              echo "::error::Apple signing never runs on $EVENT_NAME events."
+              exit 1 ;;
+          esac
+          if [ "$REPO_IS_FORK" = "true" ]; then
+            echo "::error::$REPO is a fork; Apple signing runs only in the original repository."
+            exit 1
+          fi
+          if [ -n "$RUN_HEAD_REPO" ] && [ "$RUN_HEAD_REPO" != "$REPO" ]; then
+            echo "::error::Triggered by a workflow_run from $RUN_HEAD_REPO, not $REPO."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare
+        env:
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          EXPORT_METHOD: ${{ inputs.export-method }}
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+          UPLOAD: ${{ inputs.upload }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if { [ -n "$PROJECT" ] && [ -n "$WORKSPACE" ]; } || [ -z "$PROJECT$WORKSPACE" ]; then
+            fail "Set exactly one of project and workspace."
+          fi
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "build-number must be 1 to 3 dot separated integers."
+          [ -z "$TEAM_ID" ] || [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "team-id must be a 10 character Apple team ID."
+          case "$EXPORT_METHOD" in
+            app-store-connect) ;;
+            release-testing|enterprise) [ "$UPLOAD" != "true" ] || fail "upload needs export-method app-store-connect." ;;
+            *) fail "Unsupported export-method: $EXPORT_METHOD" ;;
+          esac
+          if [ -n "$XCODE_VERSION" ]; then
+            app="$XCODE_VERSION"
+            [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
+            [ -d "$app/Contents/Developer" ] || fail "No Xcode at $app."
+            echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$app/Contents/Developer"
+          fi
+          xcodebuild -version
+
+          work="$RUNNER_TEMP/versionizer-apple"
+          mkdir -p "$work"
+          {
+            echo "WORK_DIR=$work"
+            echo "ASC_KEY_PATH=$work/asc-key.p8"
+          } >> "$GITHUB_ENV"
+
+          plist="$work/ExportOptions.plist"
+          destination="export"
+          if [ "$UPLOAD" = "true" ]; then destination=upload; fi
+          plutil -create xml1 "$plist"
+          plutil -insert method -string "$EXPORT_METHOD" "$plist"
+          plutil -insert destination -string "$destination" "$plist"
+          plutil -insert signingStyle -string automatic "$plist"
+          if [ "$EXPORT_METHOD" = "app-store-connect" ]; then
+            plutil -insert manageAppVersionAndBuildNumber -bool NO "$plist"
+          fi
+          if [ -n "$TEAM_ID" ]; then plutil -insert teamID -string "$TEAM_ID" "$plist"; fi
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -z "$ASC_KEY_P8" ]; then echo "::error::ASC_KEY_P8 is empty."; exit 1; fi
+          (umask 077 && printf '%s' "$ASC_KEY_P8" | base64 --decode > "$ASC_KEY_PATH")
+          chmod 600 "$ASC_KEY_PATH"
+          if ! grep -q 'PRIVATE KEY' "$ASC_KEY_PATH"; then
+            echo "::error::ASC_KEY_P8 is not a base64 encoded .p8 key."
+            exit 1
+          fi
+
+      - name: Archive
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          SCHEME: ${{ inputs.scheme }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+        run: |
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ]; then
+            echo "::error::ASC_KEY_ID and ASC_ISSUER_ID must be set."
+            exit 1
+          fi
+          container=(-project "$PROJECT")
+          if [ -n "$WORKSPACE" ]; then container=(-workspace "$WORKSPACE"); fi
+          team=()
+          if [ -n "$TEAM_ID" ]; then team=("DEVELOPMENT_TEAM=$TEAM_ID"); fi
+          xcodebuild archive "${container[@]}" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$WORK_DIR/app.xcarchive" \
+            -derivedDataPath "$WORK_DIR/DerivedData" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            "CURRENT_PROJECT_VERSION=$BUILD_NUMBER" \
+            "${team[@]}"
+
+      - name: Export${{ inputs.upload && ' and upload to TestFlight' || ' (dry run)' }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$WORK_DIR/app.xcarchive" \
+            -exportPath "$WORK_DIR/export" \
+            -exportOptionsPlist "$WORK_DIR/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Clean up
+        if: always()
+        run: |
+          work="${RUNNER_TEMP:?}/versionizer-apple"
+          rm -f "$work/asc-key.p8"
+          rm -rf -- "$work"

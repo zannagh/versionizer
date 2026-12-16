@@ -1,0 +1,288 @@
+name: Apple macOS Developer ID
+
+# Reusable workflow: archive a macOS app, export it with Developer ID signing
+# and, with upload: true, notarize, staple and upload it as an artifact.
+# upload: false is a dry run (archive and export only).
+# Signing uses Xcode cloud signing with the App Store Connect API key, or the
+# DEVID_P12 certificate in a temporary keychain when that secret is given.
+# Refuses pull_request* events and forks. Callers need `contents: read`.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as a JSON string, e.g. "macos-15" or ["self-hosted","macOS"]'
+        type: string
+        required: true
+      environment:
+        description: 'GitHub environment the job binds to; its secrets are used'
+        type: string
+        required: true
+      scheme:
+        description: 'Xcode scheme to archive'
+        type: string
+        required: true
+      project:
+        description: 'Path to the .xcodeproj (set this or workspace)'
+        type: string
+        required: false
+        default: ''
+      workspace:
+        description: 'Path to the .xcworkspace (set this or project)'
+        type: string
+        required: false
+        default: ''
+      configuration:
+        description: 'Build configuration'
+        type: string
+        required: false
+        default: 'Release'
+      xcode-version:
+        description: 'Empty: runner default. A path (/Applications/Xcode.app) or a version (/Applications/Xcode_<v>.app)'
+        type: string
+        required: false
+        default: ''
+      build-number:
+        description: 'CFBundleVersion, e.g. 42 or 1.2.42; set as CURRENT_PROJECT_VERSION'
+        type: string
+        required: true
+      team-id:
+        description: 'Apple team ID (optional if the project sets DEVELOPMENT_TEAM)'
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: 'Directory containing the project or workspace'
+        type: string
+        required: false
+        default: '.'
+      artifact-name:
+        description: 'Name of the uploaded artifact; empty means <scheme>-<build-number>'
+        type: string
+        required: false
+        default: ''
+      upload:
+        description: 'true notarizes, staples and uploads the artifact; false archives and exports only'
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      ASC_KEY_ID:
+        description: 'App Store Connect API key ID'
+        required: true
+      ASC_ISSUER_ID:
+        description: 'App Store Connect API issuer ID'
+        required: true
+      ASC_KEY_P8:
+        description: 'Base64 of the App Store Connect API key (.p8)'
+        required: true
+      DEVID_P12:
+        description: 'Base64 of a Developer ID Application certificate (.p12); empty uses cloud signing'
+        required: false
+      DEVID_P12_PASSWORD:
+        description: 'Password of DEVID_P12'
+        required: false
+
+jobs:
+  developer-id:
+    name: Developer ID
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Refuse untrusted triggers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request*)
+              echo "::error::Apple signing never runs on $EVENT_NAME events."
+              exit 1 ;;
+          esac
+          if [ "$REPO_IS_FORK" = "true" ]; then
+            echo "::error::$REPO is a fork; Apple signing runs only in the original repository."
+            exit 1
+          fi
+          if [ -n "$RUN_HEAD_REPO" ] && [ "$RUN_HEAD_REPO" != "$REPO" ]; then
+            echo "::error::Triggered by a workflow_run from $RUN_HEAD_REPO, not $REPO."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare
+        env:
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if { [ -n "$PROJECT" ] && [ -n "$WORKSPACE" ]; } || [ -z "$PROJECT$WORKSPACE" ]; then
+            fail "Set exactly one of project and workspace."
+          fi
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "build-number must be 1 to 3 dot separated integers."
+          [ -z "$TEAM_ID" ] || [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "team-id must be a 10 character Apple team ID."
+          if [ -n "$XCODE_VERSION" ]; then
+            app="$XCODE_VERSION"
+            [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
+            [ -d "$app/Contents/Developer" ] || fail "No Xcode at $app."
+            echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$app/Contents/Developer"
+          fi
+          xcodebuild -version
+
+          work="$RUNNER_TEMP/versionizer-apple"
+          mkdir -p "$work/dist"
+          {
+            echo "WORK_DIR=$work"
+            echo "ASC_KEY_PATH=$work/asc-key.p8"
+          } >> "$GITHUB_ENV"
+
+          plist="$work/ExportOptions.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert method -string developer-id "$plist"
+          plutil -insert destination -string export "$plist"
+          plutil -insert signingStyle -string automatic "$plist"
+          if [ -n "$TEAM_ID" ]; then plutil -insert teamID -string "$TEAM_ID" "$plist"; fi
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -z "$ASC_KEY_P8" ]; then echo "::error::ASC_KEY_P8 is empty."; exit 1; fi
+          (umask 077 && printf '%s' "$ASC_KEY_P8" | base64 --decode > "$ASC_KEY_PATH")
+          chmod 600 "$ASC_KEY_PATH"
+          if ! grep -q 'PRIVATE KEY' "$ASC_KEY_PATH"; then
+            echo "::error::ASC_KEY_P8 is not a base64 encoded .p8 key."
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate
+        env:
+          DEVID_P12: ${{ secrets.DEVID_P12 }}
+          DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD }}
+        run: |
+          if [ -z "$DEVID_P12" ]; then
+            echo "No DEVID_P12 given, relying on Xcode cloud signing."
+            exit 0
+          fi
+          keychain="$WORK_DIR/devid.keychain-db"
+          password="$(openssl rand -base64 32)"
+          # Saved before any change; the clean-up step restores it.
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychains.orig"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          (umask 077 && printf '%s' "$DEVID_P12" | base64 --decode > "$WORK_DIR/devid.p12")
+          security import "$WORK_DIR/devid.p12" -k "$keychain" -f pkcs12 -P "$DEVID_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$WORK_DIR/devid.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          search=("$keychain")
+          while IFS= read -r k; do search+=("$k"); done < "$WORK_DIR/keychains.orig"
+          security list-keychains -d user -s "${search[@]}"
+
+      - name: Archive
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          SCHEME: ${{ inputs.scheme }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+        run: |
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ]; then
+            echo "::error::ASC_KEY_ID and ASC_ISSUER_ID must be set."
+            exit 1
+          fi
+          container=(-project "$PROJECT")
+          if [ -n "$WORKSPACE" ]; then container=(-workspace "$WORKSPACE"); fi
+          team=()
+          if [ -n "$TEAM_ID" ]; then team=("DEVELOPMENT_TEAM=$TEAM_ID"); fi
+          xcodebuild archive "${container[@]}" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=macOS' \
+            -archivePath "$WORK_DIR/app.xcarchive" \
+            -derivedDataPath "$WORK_DIR/DerivedData" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            "CURRENT_PROJECT_VERSION=$BUILD_NUMBER" \
+            "${team[@]}"
+
+      - name: Export with Developer ID
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$WORK_DIR/app.xcarchive" \
+            -exportPath "$WORK_DIR/export" \
+            -exportOptionsPlist "$WORK_DIR/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Notarize and staple
+        if: inputs.upload
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          app="$(find "$WORK_DIR/export" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$app" ]; then echo "::error::No .app in the export."; exit 1; fi
+          auth=(--key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+          ditto -c -k --keepParent "$app" "$WORK_DIR/notarize.zip"
+          xcrun notarytool submit "$WORK_DIR/notarize.zip" "${auth[@]}" \
+            --wait --timeout 1h --output-format json > "$WORK_DIR/notary.json" || true
+          status="$(plutil -extract status raw -o - "$WORK_DIR/notary.json" || echo unknown)"
+          if [ "$status" != "Accepted" ]; then
+            id="$(plutil -extract id raw -o - "$WORK_DIR/notary.json" || true)"
+            if [ -n "$id" ]; then xcrun notarytool log "$id" "${auth[@]}" || true; fi
+            echo "::error::Notarization status: $status"
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          # Zip with ditto: upload-artifact drops symlinks and permissions inside the bundle.
+          ditto -c -k --keepParent "$app" "$WORK_DIR/dist/$(basename "$app" .app).zip"
+
+      - name: Upload artifact
+        if: inputs.upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name || format('{0}-{1}', inputs.scheme, inputs.build-number) }}
+          path: ${{ runner.temp }}/versionizer-apple/dist/*.zip
+          if-no-files-found: error
+
+      - name: Clean up
+        if: always()
+        run: |
+          work="${RUNNER_TEMP:?}/versionizer-apple"
+          rm -f "$work/asc-key.p8" "$work/devid.p12"
+          if [ -f "$work/keychains.orig" ]; then
+            search=()
+            while IFS= read -r k; do search+=("$k"); done < "$work/keychains.orig"
+            security list-keychains -d user -s "${search[@]}" || true
+          fi
+          if [ -e "$work/devid.keychain-db" ]; then
+            security delete-keychain "$work/devid.keychain-db" || true
+          fi
+          rm -rf -- "$work"
