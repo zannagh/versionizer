@@ -1,0 +1,46 @@
+# Caller workflow for the Apple iOS TestFlight reusable workflow.
+# Copy to .github/workflows/testflight.yml in your (private) app repository.
+#
+# Setup:
+# - Environment `apple-release`, deployable only from main and release tags,
+#   holding the secrets ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (base64 .p8).
+# - Repository variable RUNS_ON, a JSON object with a `release` runner, e.g.
+#   {"release": ["self-hosted", "macOS", "release"]}
+# - Pin the workflow by full commit SHA, never a branch or tag.
+name: TestFlight
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Upload to TestFlight (false: archive and export only)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    # Replace with the full commit SHA of the versionizer release you use.
+    uses: zannagh/versionizer/.github/workflows/apple-ios-testflight.yml@0000000000000000000000000000000000000000
+    with:
+      runs-on: ${{ toJSON(fromJSON(vars.RUNS_ON).release) }}
+      environment: apple-release
+      scheme: MyApp
+      project: MyApp.xcodeproj
+      build-number: ${{ github.run_number }}
+      team-id: ABCDE12345
+      # Pushes upload; manual runs upload only when asked.
+      upload: ${{ github.event_name == 'push' || inputs.upload }}
+    secrets:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}

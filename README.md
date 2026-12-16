@@ -585,6 +585,73 @@ It never fails the job: on a miss or an API error `hit` is `false` and a notice 
 
 The `release` event works the same way with the tagged commit's tree and tag. A push-to-main run may also call `save` after its own green build so a release after a non-PR push still hits; give the release job `accept-events: pull_request,push` for that. The selection logic is `build-reuse/select-artifact.sh`, tested by `tests/test-build-reuse.sh`.
 
+## Apple signing (TestFlight and Developer ID)
+
+Two reusable workflows build and sign Apple apps on a macOS runner the caller chooses:
+
+- `apple-ios-testflight.yml`: archive, export and, with `upload: true`, upload to TestFlight (`destination: upload` in the generated ExportOptions.plist).
+- `apple-macos-developer-id.yml`: archive, export with Developer ID and, with `upload: true`, notarize (`notarytool submit --wait`), staple and upload the app, zipped with `ditto`, as a workflow artifact.
+
+`upload: false` (the default) is a dry run: archive and export only.
+
+Signing uses Xcode cloud signing (`-allowProvisioningUpdates` with the App Store Connect API key; the key needs the Admin role for cloud-managed distribution certificates). Before the archive, each job creates its own keychain under `$RUNNER_TEMP` (random password), prepends it to the user search list and makes it the user's default keychain, so Xcode has a place for any identity it creates. For macOS, a `DEVID_P12` secret imports a Developer ID certificate into that same keychain (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`). A clean-up step that always runs restores the previous default keychain and search list, deletes the job keychain and removes the key file, archive and DerivedData.
+
+Call them from a job on `main` or a release tag only, pinned by **full commit SHA**, with the secrets passed explicitly (no `secrets: inherit`):
+
+```yaml
+jobs:
+  testflight:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    uses: zannagh/versionizer/.github/workflows/apple-ios-testflight.yml@<full sha>
+    with:
+      runs-on: ${{ toJSON(fromJSON(vars.RUNS_ON).release) }}
+      environment: apple-release
+      scheme: MyApp
+      project: MyApp.xcodeproj
+      build-number: ${{ github.run_number }}
+      upload: true
+    secrets:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+```
+
+See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS workflow takes the same inputs except `export-method`, plus `artifact-name` and the optional secrets `DEVID_P12` and `DEVID_P12_PASSWORD`.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `runs-on` | required | Runner as a JSON string: `"macos-15"` or `["self-hosted","macOS"]` |
+| `environment` | required | GitHub environment the signing job binds to. A calling job cannot set `environment:` itself, so the reusable job does; its environment secrets take precedence over the passed ones |
+| `scheme` | required | Xcode scheme |
+| `project` / `workspace` | `''` | Exactly one of them, relative to `working-directory` |
+| `configuration` | `Release` | Build configuration |
+| `export-method` (iOS only) | `app-store-connect` | Also `release-testing` or `enterprise`, which need `upload: false` |
+| `xcode-version` | `''` | Empty uses the runner's selected Xcode. An absolute path (`/Applications/Xcode.app`) or a version (`/Applications/Xcode_<v>.app` must exist). Selected through `DEVELOPER_DIR`, no `sudo` |
+| `build-number` | required | `CFBundleVersion` (1 to 3 dot separated integers), passed as `CURRENT_PROJECT_VERSION=<n>` to `xcodebuild archive`. Your Info.plist must use `$(CURRENT_PROJECT_VERSION)` (Xcode's default) |
+| `team-id` | `''` | Apple team ID, set as `DEVELOPMENT_TEAM` and `teamID` if given |
+| `working-directory` | `.` | Directory of the project or workspace |
+| `artifact-name` (macOS only) | `<scheme>-<build-number>` | Name of the uploaded artifact |
+| `upload` | `false` | See above |
+
+| Secret | Meaning |
+|---|---|
+| `ASC_KEY_ID`, `ASC_ISSUER_ID` | App Store Connect API key ID and issuer ID |
+| `ASC_KEY_P8` | Base64 of the `.p8` key; written to `$RUNNER_TEMP` with mode 600 |
+| `DEVID_P12`, `DEVID_P12_PASSWORD` (macOS, optional) | Base64 of a Developer ID Application `.p12` and its password |
+
+Each secret is set only in the env of the steps that use it. The job fails at once if `github.event_name` starts with `pull_request`, if the repository is a fork (`github.event.repository.fork`), or if a `workflow_run` was triggered from another repository (`github.event.workflow_run.head_repository`). Guard the calling job with an environment that only `main` and release tags may deploy to.
+
+Runner requirements:
+
+- **One job at a time per runner user.** Jobs running as the same user can read each other's process arguments (keychain and `.p12` passwords) and `$RUNNER_TEMP`, and race on the user's keychain search list and default keychain.
+- No keychain may carry over between jobs (own home per job, or wiped afterwards).
+- On a wiped home the archive step may make Xcode create a new Apple Development certificate on every run, and Apple caps how many a team can have. Run a dry run (`upload: false`) first, then check in App Store Connect whether a new certificate appeared.
+- On runners whose job sandbox blocks `launchservicesd` or `mds`, the same dry run shows whether `xcodebuild -exportArchive` and `notarytool` need them.
+
+`environment` must name an existing environment that holds the secrets. A misspelled name makes GitHub create a new environment with no protection rules (and no secrets).
+
 ## NuGet Package (Local .NET Versioning)
 
 The `Versionizer` NuGet package provides automatic GitVersion-based versioning that works in **every** .NET build environment — `dotnet build`, Visual Studio (any version), Rider, VSCode. Unlike `GitVersion.MsBuild`, it uses the CLI tool instead of a managed MSBuild task assembly, so there are no IDE compatibility issues.
