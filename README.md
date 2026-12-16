@@ -594,7 +594,7 @@ Two reusable workflows build and sign Apple apps on a macOS runner the caller ch
 
 `upload: false` (the default) is a dry run: archive and export only.
 
-Signing uses Xcode cloud signing (`-allowProvisioningUpdates` with the App Store Connect API key; the key needs the Admin role for cloud-managed distribution certificates). For macOS, a `DEVID_P12` secret instead imports a Developer ID certificate into a temporary keychain under `$RUNNER_TEMP` (random password, `-T /usr/bin/codesign`, partition list `apple-tool:,apple:`), prepended to the user search list. A clean-up step that always runs restores the search list, deletes the keychain and removes the key file, archive and DerivedData.
+Signing uses Xcode cloud signing (`-allowProvisioningUpdates` with the App Store Connect API key; the key needs the Admin role for cloud-managed distribution certificates). Before the archive, each job creates its own keychain under `$RUNNER_TEMP` (random password), prepends it to the user search list and makes it the user's default keychain, so Xcode has a place for any identity it creates. For macOS, a `DEVID_P12` secret imports a Developer ID certificate into that same keychain (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`). A clean-up step that always runs restores the previous default keychain and search list, deletes the job keychain and removes the key file, archive and DerivedData.
 
 Call them from a job on `main` or a release tag only, pinned by **full commit SHA**, with the secrets passed explicitly (no `secrets: inherit`):
 
@@ -643,7 +643,14 @@ See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS wo
 
 Each secret is set only in the env of the steps that use it. The job fails at once if `github.event_name` starts with `pull_request`, if the repository is a fork (`github.event.repository.fork`), or if a `workflow_run` was triggered from another repository (`github.event.workflow_run.head_repository`). Guard the calling job with an environment that only `main` and release tags may deploy to.
 
-Self-hosted runners must give each job its own user or home (no keychain carried over between jobs). On runners whose job sandbox blocks `launchservicesd` or `mds`, check in a first dry run whether `xcodebuild -exportArchive` and `notarytool` need them.
+Runner requirements:
+
+- **One job at a time per runner user.** Jobs running as the same user can read each other's process arguments (keychain and `.p12` passwords) and `$RUNNER_TEMP`, and race on the user's keychain search list and default keychain.
+- No keychain may carry over between jobs (own home per job, or wiped afterwards).
+- On a wiped home the archive step may make Xcode create a new Apple Development certificate on every run, and Apple caps how many a team can have. Run a dry run (`upload: false`) first, then check in App Store Connect whether a new certificate appeared.
+- On runners whose job sandbox blocks `launchservicesd` or `mds`, the same dry run shows whether `xcodebuild -exportArchive` and `notarytool` need them.
+
+`environment` must name an existing environment that holds the secrets. A misspelled name makes GitHub create a new environment with no protection rules (and no secrets).
 
 ## NuGet Package (Local .NET Versioning)
 

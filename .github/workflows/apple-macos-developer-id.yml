@@ -4,7 +4,7 @@ name: Apple macOS Developer ID
 # and, with upload: true, notarize, staple and upload it as an artifact.
 # upload: false is a dry run (archive and export only).
 # Signing uses Xcode cloud signing with the App Store Connect API key, or the
-# DEVID_P12 certificate in a temporary keychain when that secret is given.
+# DEVID_P12 certificate when given. Both go into a per-job keychain.
 # Refuses pull_request* events and forks. Callers need `contents: read`.
 
 on:
@@ -135,6 +135,7 @@ jobs:
           fi
           [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "build-number must be 1 to 3 dot separated integers."
           [ -z "$TEAM_ID" ] || [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "team-id must be a 10 character Apple team ID."
+          case "$XCODE_VERSION" in *$'\n'*|*$'\r'*) fail "xcode-version must be a single line." ;; esac
           if [ -n "$XCODE_VERSION" ]; then
             app="$XCODE_VERSION"
             [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
@@ -170,29 +171,32 @@ jobs:
             exit 1
           fi
 
-      - name: Import Developer ID certificate
+      - name: Create job keychain
         env:
           DEVID_P12: ${{ secrets.DEVID_P12 }}
           DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD }}
         run: |
-          if [ -z "$DEVID_P12" ]; then
-            echo "No DEVID_P12 given, relying on Xcode cloud signing."
-            exit 0
-          fi
-          keychain="$WORK_DIR/devid.keychain-db"
+          keychain="$WORK_DIR/job.keychain-db"
           password="$(openssl rand -base64 32)"
-          # Saved before any change; the clean-up step restores it.
+          # Saved before any change; the clean-up step restores both. A wiped home may have no default.
+          { security default-keychain -d user || true; } | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychain-default.orig"
           security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychains.orig"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
-          (umask 077 && printf '%s' "$DEVID_P12" | base64 --decode > "$WORK_DIR/devid.p12")
-          security import "$WORK_DIR/devid.p12" -k "$keychain" -f pkcs12 -P "$DEVID_P12_PASSWORD" -T /usr/bin/codesign
-          rm -f "$WORK_DIR/devid.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          if [ -n "$DEVID_P12" ]; then
+            (umask 077 && printf '%s' "$DEVID_P12" | base64 --decode > "$WORK_DIR/devid.p12")
+            security import "$WORK_DIR/devid.p12" -k "$keychain" -f pkcs12 -P "$DEVID_P12_PASSWORD" -T /usr/bin/codesign
+            rm -f "$WORK_DIR/devid.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          else
+            echo "No DEVID_P12 given, relying on Xcode cloud signing."
+          fi
           search=("$keychain")
           while IFS= read -r k; do search+=("$k"); done < "$WORK_DIR/keychains.orig"
           security list-keychains -d user -s "${search[@]}"
+          # Xcode stores any development identity it creates in the default keychain.
+          security default-keychain -d user -s "$keychain"
 
       - name: Archive
         working-directory: ${{ inputs.working-directory }}
@@ -277,12 +281,15 @@ jobs:
         run: |
           work="${RUNNER_TEMP:?}/versionizer-apple"
           rm -f "$work/asc-key.p8" "$work/devid.p12"
+          if [ -s "$work/keychain-default.orig" ]; then
+            security default-keychain -d user -s "$(head -n 1 "$work/keychain-default.orig")" || true
+          fi
           if [ -f "$work/keychains.orig" ]; then
             search=()
             while IFS= read -r k; do search+=("$k"); done < "$work/keychains.orig"
             security list-keychains -d user -s "${search[@]}" || true
           fi
-          if [ -e "$work/devid.keychain-db" ]; then
-            security delete-keychain "$work/devid.keychain-db" || true
+          if [ -e "$work/job.keychain-db" ]; then
+            security delete-keychain "$work/job.keychain-db" || true
           fi
           rm -rf -- "$work"

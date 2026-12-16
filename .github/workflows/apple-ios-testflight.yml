@@ -134,6 +134,7 @@ jobs:
             release-testing|enterprise) [ "$UPLOAD" != "true" ] || fail "upload needs export-method app-store-connect." ;;
             *) fail "Unsupported export-method: $EXPORT_METHOD" ;;
           esac
+          case "$XCODE_VERSION" in *$'\n'*|*$'\r'*) fail "xcode-version must be a single line." ;; esac
           if [ -n "$XCODE_VERSION" ]; then
             app="$XCODE_VERSION"
             [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
@@ -173,6 +174,22 @@ jobs:
             echo "::error::ASC_KEY_P8 is not a base64 encoded .p8 key."
             exit 1
           fi
+
+      - name: Create job keychain
+        run: |
+          keychain="$WORK_DIR/job.keychain-db"
+          password="$(openssl rand -base64 32)"
+          # Saved before any change; the clean-up step restores both. A wiped home may have no default.
+          { security default-keychain -d user || true; } | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychain-default.orig"
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychains.orig"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          search=("$keychain")
+          while IFS= read -r k; do search+=("$k"); done < "$WORK_DIR/keychains.orig"
+          security list-keychains -d user -s "${search[@]}"
+          # Xcode stores any development identity it creates in the default keychain.
+          security default-keychain -d user -s "$keychain"
 
       - name: Archive
         working-directory: ${{ inputs.working-directory }}
@@ -226,4 +243,15 @@ jobs:
         run: |
           work="${RUNNER_TEMP:?}/versionizer-apple"
           rm -f "$work/asc-key.p8"
+          if [ -s "$work/keychain-default.orig" ]; then
+            security default-keychain -d user -s "$(head -n 1 "$work/keychain-default.orig")" || true
+          fi
+          if [ -f "$work/keychains.orig" ]; then
+            search=()
+            while IFS= read -r k; do search+=("$k"); done < "$work/keychains.orig"
+            security list-keychains -d user -s "${search[@]}" || true
+          fi
+          if [ -e "$work/job.keychain-db" ]; then
+            security delete-keychain "$work/job.keychain-db" || true
+          fi
           rm -rf -- "$work"
