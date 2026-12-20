@@ -335,7 +335,7 @@ A reusable workflow that turns conventional commits on `main` into stable releas
 | `feat:` | minor |
 | `fix:`, `perf:` | patch |
 | `type!:`, `type(scope)!:` or a `BREAKING CHANGE:` footer | major (minor while the version is `0.x`) |
-| `chore`, `ci`, `docs`, `build`, `test`, `refactor`, `style` | no release |
+| `chore`, `ci`, `docs`, `build`, `test`, `refactor`, `style`, `revert` | no release |
 
 Call it from a workflow that runs on push to `main`:
 
@@ -382,6 +382,69 @@ mode: dry-run   # dry-run | release | off
 ```
 
 The release is created with `GITHUB_TOKEN`, so it does not start `release: published` workflows. Publish in a later job that reads the outputs, as shown above. The calculator is plain bash (`release/`) and is tested by `tests/test-next-version.sh`.
+
+## Pull request title check (v3)
+
+With squash merges the pull request title becomes the commit on `main`, and that commit is what the release bot reads. This check fails a pull request whose title is not a conventional commit:
+
+```
+type(optional-scope)!: subject
+```
+
+It parses the title with the same expression and the same list of types as the release bot (`release/commits.sh`), so a title that passes is a commit the release bot understands:
+
+| Title | Release after the merge |
+|---|---|
+| `feat: …` | minor |
+| `fix: …`, `perf: …` | patch |
+| any type with `!`, as in `feat!: …` or `fix(api)!: …` | major (minor while the version is `0.x`) |
+| `refactor`, `chore`, `ci`, `docs`, `build`, `test`, `style`, `revert` | none from the title alone |
+
+Call the reusable workflow from a workflow of its own (`examples/pr-title-caller.yml`):
+
+```yaml
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-title:
+    uses: zannagh/versionizer/.github/workflows/pr-title.yml@v3
+```
+
+`edited` runs the check again when the title changes. The workflow reads only the title from the event, checks out none of the pull request's code and uses no secrets, so it is safe on `pull_request` for pull requests from forks; do not move it to `pull_request_target`.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `types` | the types above | Allowed types, separated by spaces or commas. Replaces the default list |
+| `require-scope` | `false` | `true` requires a scope, as in `fix(parser): …` |
+| `max-length` | `72` | Longest allowed title in characters; `0` turns the limit off |
+| `title` | title of the pull request | Title to check |
+| `runs-on` | `ubuntu-latest` | Runner label |
+| `versionizer-ref` | `v3` | Ref of this repo that provides the scripts |
+
+Rules: the type is one of the allowed types (upper case is accepted, the release bot lowers it), a scope may not be empty, a space follows the colon, the subject is not empty, and the title is one line. A failing run shows the reason, the expected form and the allowed types. A type of your own that the release bot does not know never causes a release, unless it carries a `!`.
+
+To use it as a step in a job you already have, call the composite action. It needs no checkout:
+
+```yaml
+- uses: zannagh/versionizer/check-pr-title@v3
+  # with:
+  #   types: feat, fix, chore
+  #   require-scope: 'true'
+  #   max-length: '100'
+```
+
+The action has the inputs `title`, `types`, `require-scope` and `max-length`, and the outputs `type`, `scope`, `breaking` (`1` or `0`) and `bump` (`major`, `minor`, `patch` or `none`: what the release bot does with a commit of this title alone, before the `0.x` rule).
+
+**Make it a required check.** In the repository settings, add the check to the branch protection rule or ruleset of `main` under "Require status checks to pass". With the caller above the check is called `pr-title / Semantic title` (caller job, then the job in the reusable workflow); it can be picked once it has run on a pull request. Then make the squash commit take the title: under Settings → General → Pull Requests, allow squash merging only and set its default commit message to "Pull request title" (or "Pull request title and description"). With GitHub's own default, a pull request of a single commit is squashed with that commit's message and not with the checked title.
+
+The check is plain bash (`check-pr-title/check-title.sh`) and is tested by `tests/test-check-title.sh`.
 
 ## Reuse PR builds
 
