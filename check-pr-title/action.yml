@@ -1,0 +1,61 @@
+name: Check pull request title
+description: >
+  Fails unless the pull request title is a conventional commit the release bot
+  understands: type(optional-scope)!: subject. With squash merges the title
+  becomes the commit on the main branch, so this keeps that history semantic.
+  Needs no checkout and no token.
+
+inputs:
+  title:
+    description: Title to check
+    required: false
+    default: ${{ github.event.pull_request.title }}
+  types:
+    description: Allowed types, separated by spaces, commas or newlines. Empty allows the types the release bot knows.
+    required: false
+    default: ''
+  require-scope:
+    description: 'true to require a scope, as in fix(parser): text'
+    required: false
+    default: 'false'
+  max-length:
+    description: Longest allowed title in characters, 0 turns the limit off
+    required: false
+    default: '72'
+
+outputs:
+  type:
+    description: Type of the title, lower case
+    value: ${{ steps.check.outputs.type }}
+  scope:
+    description: Scope of the title, empty if it has none
+    value: ${{ steps.check.outputs.scope }}
+  breaking:
+    description: 1 if the title marks a breaking change with !, else 0
+    value: ${{ steps.check.outputs.breaking }}
+  bump:
+    description: What the release bot does with a commit of this title alone (major, minor, patch or none)
+    value: ${{ steps.check.outputs.bump }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check pull request title
+      id: check
+      shell: bash
+      env:
+        TITLE: ${{ inputs.title }}
+        TYPES: ${{ inputs.types }}
+        REQUIRE_SCOPE: ${{ inputs.require-scope }}
+        MAX_LENGTH: ${{ inputs.max-length }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if out="$("$ACTION_PATH/check-title.sh" --title "$TITLE" --types "$TYPES" \
+          --require-scope "$REQUIRE_SCOPE" --max-length "$MAX_LENGTH")"; then
+          printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
+          echo "Pull request title is a semantic commit."
+        else
+          rc=$?
+          printf '%s\n' "$out"
+          exit "$rc"
+        fi
