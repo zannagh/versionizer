@@ -70,7 +70,9 @@ jobs:
           BAD_OUTCOME: ${{ steps.bad.outcome }}
           SCOPE_OUTCOME: ${{ steps.scope.outcome }}
         run: |
-          [ "$GOOD_TYPE" = "feat" ] && [ "$GOOD_SCOPE" = "api" ] && [ "$GOOD_BUMP" = "major" ]
+          [ "$GOOD_TYPE" = "feat" ]
+          [ "$GOOD_SCOPE" = "api" ]
+          [ "$GOOD_BUMP" = "major" ]
           [ "$BAD_OUTCOME" = "failure" ]
           [ "$SCOPE_OUTCOME" = "failure" ]
           [ ! -e evaluated ]
@@ -80,4 +82,5 @@ jobs:
     uses: ./.github/workflows/pr-title.yml
     with:
       title: 'ci: run the title check'
+      versionizer-repository: ${{ github.repository }}
       versionizer-ref: ${{ github.sha }}
