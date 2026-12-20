@@ -66,8 +66,15 @@ t 1 "leading space" " fix: thing"
 t 1 "digit in the type" "fix2: thing"
 t 1 "merge title" "Merge pull request #1 from o/topic"
 t 1 "revert title of GitHub" 'Revert "feat: x"'
+t 0 "revert title, retitled" 'revert: "feat: x"'
+t 1 "default title of Dependabot" "Bump x from 1 to 2"
+t 0 "title of Dependabot with a prefix" "chore(deps): bump x from 1 to 2"
 t 1 "73 characters" "fix: $(printf 'x%.0s' $(seq 1 68))"
 has "length is reported" "it has 73 characters, the limit is 72"
+t 0 "72 characters of two bytes each" "fix: $(printf 'ä%.0s' $(seq 1 67))"
+LC_ALL=C t 0 "72 characters of two bytes each, C locale" "fix: $(printf 'ä%.0s' $(seq 1 67))"
+t 1 "73 characters of two bytes each" "fix: $(printf 'ä%.0s' $(seq 1 68))"
+has "length is reported in characters" "it has 73 characters, the limit is 72"
 t 1 "second line" "fix: thing"$'\n'"feat!: other"
 t 1 "leading newline" $'\n'"fix: thing"
 t 1 "carriage return" "fix: thing"$'\r'
@@ -83,6 +90,12 @@ t 0 "own types, newlines" "deps: bump" --types "feat"$'\n'"deps"
 t 1 "own types leave out the default ones" "chore: x" --types "feat fix"
 t 0 "empty types mean the default" "chore: x" --types ""
 t 2 "types with other characters" "feat: x" --types 'feat $(id)'
+mkdir -p "$work/glob"
+(cd "$work/glob" && : > feat) || exit 1
+cd "$work/glob" || exit 1
+t 2 "types of * do not become file names" "feat: x" --types '*'
+cd "$work" || exit 1
+rm -rf "$work/glob"
 t 2 "require-scope not a boolean" "feat: x" --require-scope yes
 t 2 "max-length not a number" "feat: x" --max-length ten
 t 2 "unknown option" "feat: x" --nope 1
@@ -110,6 +123,16 @@ if printf '%s\n' "$out" | grep -q '^::'; then
 else
   pass=$((pass + 1)); echo "ok   no output line starts with a workflow command"
 fi
+t 1 "older log command in the title" "wip ##[error]x ##[group]y"
+has "the older log command is broken up" "  Title:    wip ## [error]x ## [group]y"
+if printf '%s\n' "$out" | grep -qF '##['; then
+  fail=$((fail + 1)); echo "FAIL the output holds an older log command"
+else
+  pass=$((pass + 1)); echo "ok   no output holds an older log command"
+fi
+t 1 "older log command on a second line" "wip"$'\n'"##[error]x"
+has "the same on the title line" "  Title:    wip ## [error]x"
+t 0 "older log command in a valid title" "fix: ##[warning]x"
 GITHUB_ACTIONS=true t 1 "annotation on GitHub" "wip"$'\n'"::warning::x"
 [ "$(printf '%s\n' "$out" | grep -c '^::')" = 1 ] && printf '%s\n' "$out" | grep -q '^::error title=PR title is not a semantic commit::'
 t $? "the only workflow command is the error of the check" "feat: x"

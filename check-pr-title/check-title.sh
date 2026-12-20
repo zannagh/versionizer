@@ -44,17 +44,22 @@ case "$max_length" in
 esac
 
 allowed=""
+set -f # split on spaces, but a * in the list must not turn into file names
 for t in $(printf '%s' "${types:-$CC_KNOWN_TYPES}" | tr ',\n\r\t' '    ' | tr '[:upper:]' '[:lower:]'); do
   case "$t" in
     *[!a-z]*) usage_error "types may only contain letters, separated by spaces or commas" ;;
   esac
   allowed="$allowed $t"
 done
+set +f
 allowed="${allowed# }"
 [ -n "$allowed" ] || usage_error "types is empty"
 
-# One line, so that a title can never start a line of its own in the log.
+# One line, so that a title can never start a line of its own in the log, and
+# no "##[", so that it cannot form a log command of the older kind in mid-line.
 shown="$(printf '%s' "$title" | tr '\n\r' '  ')"
+log_command='##['
+shown="${shown//"$log_command"/## [}"
 
 reject() {
   {
@@ -91,8 +96,11 @@ case "$cc_desc" in
   *[![:space:]]*) ;;
   *) reject "the subject is empty" ;;
 esac
-if [ "$max_length" -gt 0 ] && [ "${#title}" -gt "$max_length" ]; then
-  reject "it has ${#title} characters, the limit is $max_length"
+# Characters and not bytes, whatever the locale: the continuation bytes of
+# UTF-8 are left out of the count.
+length=$(($(printf '%s' "$title" | LC_ALL=C tr -d '\200-\277' | wc -c)))
+if [ "$max_length" -gt 0 ] && [ "$length" -gt "$max_length" ]; then
+  reject "it has $length characters, the limit is $max_length"
 fi
 
 level="$(printf 'title\t%s\t%s\t\t\n' "$cc_type" "$cc_breaking" | bump_level)"
