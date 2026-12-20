@@ -6,12 +6,15 @@ name: PR title
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  # With a merge queue and this check required, add the next line: the queue
+  # waits for the check, and the run passes there without looking at a title.
+  # merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-title-${{ github.event.pull_request.number }}
+  group: pr-title-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,3 +25,7 @@ jobs:
     #   require-scope: false
     #   max-length: 72       # 0 turns the limit off
     #   runs-on: ubuntu-latest
+    #
+    # The scripts come from the tag v3, whatever follows the @ above. If you pin
+    # the workflow to a commit SHA or a full version, give the same pin here:
+    #   versionizer-ref: <the same SHA or version>
