@@ -427,8 +427,26 @@ jobs:
 | `title` | title of the pull request | Title to check |
 | `runs-on` | `ubuntu-latest` | Runner label |
 | `versionizer-ref` | `v3` | Ref of this repo that provides the scripts |
+| `versionizer-repository` | `zannagh/versionizer` | Repository that provides the scripts; only a fork of this repo changes it |
 
-Rules: the type is one of the allowed types (upper case is accepted, the release bot lowers it), a scope may not be empty, a space follows the colon, the subject is not empty, and the title is one line. A failing run shows the reason, the expected form and the allowed types. A type of your own that the release bot does not know never causes a release, unless it carries a `!`.
+**Pinning.** The scripts are checked out at `versionizer-ref`, whatever follows the `@` of `uses:`. If you pin the workflow to a commit SHA or a full version, set `versionizer-ref` to the same value, or the scripts still follow the moving `v3` tag:
+
+```yaml
+jobs:
+  pr-title:
+    uses: zannagh/versionizer/.github/workflows/pr-title.yml@<sha>
+    with:
+      versionizer-ref: <the same sha>
+```
+
+Rules: the type is one of the allowed types (upper case is accepted, the release bot lowers it), a scope may not be empty, a space follows the colon, the subject is not empty, and the title is one line. A failing run shows the reason, the expected form and the allowed types. A type of your own that the release bot does not know never causes a release, unless it carries a `!`. The length is counted in characters, not bytes.
+
+**Reverts and Dependabot.** Two titles that GitHub writes for you are rejected: `Revert "feat: x"` from the revert button, and Dependabot's default `Bump x from 1 to 2`. Retitle them (`revert: feat: x`, `chore(deps): bump x from 1 to 2`), or give Dependabot a prefix in `.github/dependabot.yml`, under each entry of `updates`:
+
+```yaml
+    commit-message:
+      prefix: "chore(deps)"
+```
 
 To use it as a step in a job you already have, call the composite action. It needs no checkout:
 
@@ -443,6 +461,10 @@ To use it as a step in a job you already have, call the composite action. It nee
 The action has the inputs `title`, `types`, `require-scope` and `max-length`, and the outputs `type`, `scope`, `breaking` (`1` or `0`) and `bump` (`major`, `minor`, `patch` or `none`: what the release bot does with a commit of this title alone, before the `0.x` rule).
 
 **Make it a required check.** In the repository settings, add the check to the branch protection rule or ruleset of `main` under "Require status checks to pass". With the caller above the check is called `pr-title / Semantic title` (caller job, then the job in the reusable workflow); it can be picked once it has run on a pull request. Then make the squash commit take the title: under Settings → General → Pull Requests, allow squash merging only and set its default commit message to "Pull request title" (or "Pull request title and description"). With GitHub's own default, a pull request of a single commit is squashed with that commit's message and not with the checked title.
+
+With "Pull request title and description" the description becomes the body of the commit, and the release bot reads that too: bullets in it that are conventional commits and a `BREAKING CHANGE:` footer count for the release, and this check does not look at them.
+
+**Merge queue.** A required check must also report in the queue, or the queue waits for it forever. Add `merge_group:` to the `on:` of the caller. There is no title in that event, so the run passes without checking one; the title was checked on the pull request. If the caller has a `concurrency` group, let it fall back to the ref, as in `examples/pr-title-caller.yml`, so that queue runs do not cancel each other.
 
 The check is plain bash (`check-pr-title/check-title.sh`) and is tested by `tests/test-check-title.sh`.
 
