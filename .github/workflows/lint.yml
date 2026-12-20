@@ -1,6 +1,6 @@
 name: Lint workflows
 
-# actionlint over all workflows and the Apple example caller.
+# actionlint over all workflows and the Apple and title check example callers.
 # actionlint runs shellcheck (preinstalled on ubuntu-24.04) on every run: block.
 
 on:
@@ -36,4 +36,5 @@ jobs:
       - name: Run actionlint
         run: |
           shellcheck --version
-          "$RUNNER_TEMP/actionlint" -color .github/workflows/*.yml examples/apple-ios-testflight-caller.yml
+          "$RUNNER_TEMP/actionlint" -color .github/workflows/*.yml \
+            examples/apple-ios-testflight-caller.yml examples/pr-title-caller.yml

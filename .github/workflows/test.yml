@@ -1,0 +1,86 @@
+name: Tests
+
+# Runs the title check table and the version calculator tests, then the
+# check-pr-title action and the reusable workflow as a caller would use them.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Script tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Title check table
+        run: tests/test-check-title.sh "$RUNNER_TEMP/check-title"
+
+      - name: Version calculator
+        run: tests/test-next-version.sh "$RUNNER_TEMP/next-version"
+
+  action:
+    name: check-pr-title action
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: A good title passes
+        id: good
+        uses: ./check-pr-title
+        with:
+          title: 'feat(api)!: new shape'
+
+      - name: A title full of shell syntax passes and runs nothing
+        uses: ./check-pr-title
+        with:
+          title: 'fix: "quoted" `touch evaluated` $(touch evaluated) ; touch evaluated'
+
+      - name: A bad title fails
+        id: bad
+        continue-on-error: true
+        uses: ./check-pr-title
+        with:
+          title: 'Update the readme'
+
+      - name: A missing scope fails when one is required
+        id: scope
+        continue-on-error: true
+        uses: ./check-pr-title
+        with:
+          title: 'fix: thing'
+          require-scope: 'true'
+
+      - name: Check the results
+        env:
+          GOOD_TYPE: ${{ steps.good.outputs.type }}
+          GOOD_SCOPE: ${{ steps.good.outputs.scope }}
+          GOOD_BUMP: ${{ steps.good.outputs.bump }}
+          BAD_OUTCOME: ${{ steps.bad.outcome }}
+          SCOPE_OUTCOME: ${{ steps.scope.outcome }}
+        run: |
+          [ "$GOOD_TYPE" = "feat" ]
+          [ "$GOOD_SCOPE" = "api" ]
+          [ "$GOOD_BUMP" = "major" ]
+          [ "$BAD_OUTCOME" = "failure" ]
+          [ "$SCOPE_OUTCOME" = "failure" ]
+          [ ! -e evaluated ]
+
+  workflow:
+    name: pr-title workflow
+    uses: ./.github/workflows/pr-title.yml
+    with:
+      title: 'ci: run the title check'
+      versionizer-repository: ${{ github.repository }}
+      versionizer-ref: ${{ github.sha }}

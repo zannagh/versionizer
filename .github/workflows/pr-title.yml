@@ -1,0 +1,82 @@
+name: Pull request title
+
+# Reusable workflow (v3): fail unless the pull request title is a conventional
+# commit the release bot understands. Call it from a workflow that runs on
+# `pull_request` (types: opened, edited, synchronize, reopened). It reads only
+# the title from the event, checks out none of the pull request's code and
+# needs no secrets, so it is safe for pull requests from forks. On `merge_group`
+# there is no title: the run passes, the title was checked on the pull request.
+
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: 'Title to check. Empty takes the title of the pull request that started the run.'
+        type: string
+        required: false
+        default: ''
+      types:
+        description: 'Allowed types, separated by spaces or commas. Empty allows the types the release bot knows.'
+        type: string
+        required: false
+        default: ''
+      require-scope:
+        description: 'Require a scope, as in fix(parser): text'
+        type: boolean
+        required: false
+        default: false
+      max-length:
+        description: 'Longest allowed title in characters, 0 turns the limit off'
+        type: number
+        required: false
+        default: 72
+      runs-on:
+        description: 'Runner label'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+      versionizer-ref:
+        description: 'Ref of versionizer providing the scripts. If you pin this workflow to a SHA or a full version, set the same value here.'
+        type: string
+        required: false
+        default: 'v3'
+      versionizer-repository:
+        description: 'Repository providing the scripts. Only a fork of versionizer needs to change it.'
+        type: string
+        required: false
+        default: 'zannagh/versionizer'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Semantic title
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout check scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.versionizer-repository }}
+          ref: ${{ inputs.versionizer-ref }}
+          path: .versionizer
+          persist-credentials: false
+
+      - name: Check pull request title
+        env:
+          TITLE: ${{ inputs.title || github.event.pull_request.title }}
+          TYPES: ${{ inputs.types }}
+          REQUIRE_SCOPE: ${{ inputs.require-scope }}
+          MAX_LENGTH: ${{ inputs.max-length }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "merge_group" ] && [ -z "$TITLE" ]; then
+            echo "Merge queue run: the title was checked on the pull request."
+            exit 0
+          fi
+          .versionizer/check-pr-title/check-title.sh --title "$TITLE" --types "$TYPES" \
+            --require-scope "$REQUIRE_SCOPE" --max-length "$MAX_LENGTH"
+          echo "Pull request title is a semantic commit."
