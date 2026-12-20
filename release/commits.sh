@@ -24,9 +24,16 @@ parse_cc() {
   return 0
 }
 
+# The commit types the release scripts know, space separated. The pull request
+# title check (check-pr-title) allows exactly these by default.
+CC_KNOWN_TYPES='feat fix perf refactor chore ci docs build test style revert'
+
 is_known_type() {
   case "$1" in
-    feat | fix | perf | refactor | chore | ci | docs | build | test | style | revert) return 0 ;;
+    '' | *[!a-z]*) return 1 ;;
+  esac
+  case " $CC_KNOWN_TYPES " in
+    *" $1 "*) return 0 ;;
   esac
   return 1
 }
