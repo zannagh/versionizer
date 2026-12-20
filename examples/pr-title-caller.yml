@@ -1,0 +1,24 @@
+# Caller workflow for the versionizer pull request title check (v3).
+# Copy to .github/workflows/pr-title.yml in your repository.
+# `edited` runs the check again when the title changes.
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    uses: zannagh/versionizer/.github/workflows/pr-title.yml@v3
+    # with:
+    #   types: feat, fix, perf, refactor, chore, ci, docs, build, test, style, revert
+    #   require-scope: false
+    #   max-length: 72       # 0 turns the limit off
+    #   runs-on: ubuntu-latest
