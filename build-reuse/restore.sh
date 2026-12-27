@@ -48,21 +48,22 @@ lookup_failed() {
   warned=1
 }
 
-# check_retarget PR_NUMBER: no base change in its events (at most 5 pages).
+# check_retarget PR_NUMBER RUN_CREATED_AT: no base change in its events that the run
+# may not have seen (at most 5 pages).
 check_retarget() {
   local page events count
   for page in 1 2 3 4 5; do
     events="$(api -G --data-urlencode per_page=100 --data-urlencode "page=$page" "$API/repos/$REPO/issues/$1/events" 2>"$errors")" \
       || { lookup_failed "event lookup for pull request #$1"; return 1; }
-    count="$(printf '%s' "$events" | "$sel" check-events 2>&1)" || { last="pull request #$1: $count"; return 1; }
+    count="$(printf '%s' "$events" | "$sel" check-events "$2" 2>&1)" || { last="pull request #$1: $count"; return 1; }
     [ "$count" -ge 100 ] || return 0
   done
   last="pull request #$1 has too many events to check"; return 1
 }
 
-# check_base HEAD_SHA BRANCH: the pull requests with that commit as their head,
-# and all from that branch (closed ones too), target the default branch and were
-# never retargeted.
+# check_base HEAD_SHA BRANCH RUN_CREATED_AT: the pull requests with that commit as
+# their head, and all from that branch (closed ones too), target the default
+# branch and did so before the run was created.
 check_base() {
   local pulls numbers named n
   [[ "$1" =~ ^[0-9a-f]+$ ]] && [ -n "$2" ] && [ -n "$DEFAULT_BRANCH" ] \
@@ -73,17 +74,19 @@ check_base() {
   pulls="$(api -G --data-urlencode "head=${REPO%%/*}:$2" --data-urlencode state=all --data-urlencode per_page=100 \
     "$API/repos/$REPO/pulls" 2>"$errors")" || { lookup_failed "pull request lookup"; return 1; }
   named="$(printf '%s' "$pulls" | "$sel" check-pulls "$DEFAULT_BRANCH" --allow-empty 2>&1)" || { last="$named"; return 1; }
-  for n in $(printf '%s\n' $numbers $named | sort -un); do check_retarget "$n" || return 1; done
+  for n in $(printf '%s\n' $numbers $named | sort -un); do check_retarget "$n" "$3" || return 1; done
 }
 
 # check_origin RUN_ID RUN_JSON: where the run came from. Pull request runs need
 # the default branch as base; every run's head commit must lead to HEAD's tree.
 check_origin() {
-  local event sha branch
+  local event sha branch created
   event="$(printf '%s' "$2" | jq -r '.event // ""')"
   sha="$(printf '%s' "$2" | jq -r '.head_sha // ""')"
   branch="$(printf '%s' "$2" | jq -r '.head_branch // ""')"
-  if [[ "$event" != pull_request* ]] || check_base "$sha" "$branch"; then
+  # Not run_started_at: a re-run moves that, but keeps the base of the first attempt.
+  created="$(printf '%s' "$2" | jq -r '.created_at // ""')"
+  if [[ "$event" != pull_request* ]] || check_base "$sha" "$branch" "$created"; then
     last="$("$here/check-head.sh" "$event" "$sha" 2>&1)" && return 0
   fi
   annotate "Rejected run $1: $last"

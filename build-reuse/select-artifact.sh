@@ -35,9 +35,12 @@
 #     remaining pull request must target DEFAULT_BRANCH; without --allow-empty
 #     there must be one. stdout: their numbers.
 #
-#   select-artifact.sh check-events
+#   select-artifact.sh check-events [RUN_CREATED_AT]
 #     stdin: response of GET /repos/{repo}/issues/{number}/events (one page)
-#     Rejects a pull request whose base was ever changed. stdout: page length.
+#     Rejects a pull request whose base was changed, unless the run was created
+#     at least 60 seconds after the change (a run keeps the base it was triggered
+#     with, and is created a little later). An unknown time rejects. stdout: page
+#     length.
 #
 #   select-artifact.sh check-tree TREE
 #     stdin: build-reuse.json. The tree must match.
@@ -161,12 +164,13 @@ check_pulls() {
   printf '%s' "$input" | jq -r '.[].number'
 }
 
-check_events() {
+check_events() { # [RUN_CREATED_AT]
   local input
   input="$(cat)"
   printf '%s' "$input" | jq -e 'type == "array"' >/dev/null 2>&1 || die "$(api_error "$input")"
-  printf '%s' "$input" | jq -e \
-    'any(.[]; .event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | not' >/dev/null \
+  printf '%s' "$input" | jq -e --arg run "${1:-}" '
+    [.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded")]
+    | all(.[]; (.created_at | fromdateiso8601) + 60 <= ($run | fromdateiso8601))' >/dev/null 2>&1 \
     || die "its base branch was changed, so the run may have used another base"
   printf '%s' "$input" | jq length
 }
@@ -200,7 +204,7 @@ case "${1:-}" in
   check-job) shift; [ $# -ge 2 ] || die "usage: check-job JOB_ID NAME"; check_job "$@" ;;
   check-pulls) shift; [ $# -ge 1 ] || die "usage: check-pulls DEFAULT_BRANCH [--allow-empty | --head SHA REPO]"; check_pulls "$@" ;;
   check-tree) shift; [ $# -ge 1 ] || die "usage: check-tree TREE"; check_tree "$@" ;;
-  check-events) check_events ;;
+  check-events) shift; check_events "$@" ;;
   check-marker) shift; [ $# -ge 1 ] || die "usage: check-marker TREE VERSION"; check_marker "$@" ;;
   *) die "usage: select-artifact.sh candidates|files-artifact|check-run|check-conclusion|check-job|check-pulls|check-events|check-tree|check-marker ..." ;;
 esac

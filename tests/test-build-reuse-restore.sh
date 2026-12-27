@@ -123,6 +123,19 @@ base_case forbidden-events "pull-requests: read"
 [[ "$log" == *"::warning"* ]] && ok "403 on events: warns" || bad "403 events warning" "$log"
 new_stub base-moved; echo '[{"event":"base_ref_changed"}]' > "$STUB/events-7.json"
 base_case retargeted "was changed"
+moved='[{"event":"base_ref_changed","created_at":"2026-12-01T10:00:00Z"}]'
+# run_times CREATED [STARTED]: set the times of run 200.
+run_times() {
+  jq --arg c "$1" --arg s "${2:-$1}" '. + {created_at: $c, run_started_at: $s}' "$STUB/run-200.json" > "$STUB/run.tmp" \
+    && mv "$STUB/run.tmp" "$STUB/run-200.json"
+}
+new_stub moved-before-run; echo "$moved" > "$STUB/events-7.json"; run_times 2026-12-01T10:08:28Z
+restore x
+want "base changed before the run: hit" hit true
+new_stub moved-after-run; echo "$moved" > "$STUB/events-7.json"; run_times 2026-12-01T09:00:00Z
+base_case moved-after-run "was changed"
+new_stub moved-rerun; echo "$moved" > "$STUB/events-7.json"; run_times 2026-12-01T09:00:00Z 2026-12-01T11:00:00Z
+base_case moved-before-rerun "was changed" # a re-run keeps the old base
 new_stub branch-side; stub_pulls pulls-mixed.json branch-pulls.json # commit list is clean
 base_case side-branch "#8 into evil"
 new_stub branch-moved # a closed PR of the branch that was retargeted to main
