@@ -209,6 +209,10 @@ pulls() { "$sel" check-pulls main --head @HEAD@ "${2:-zannagh/demo}" < "$fx/$1";
 runprs() { printf '{"conclusion":"success","event":"pull_request","head_repository":{"full_name":"zannagh/demo"},"pull_requests":[{"base":{"ref":"%s"}}]}' "$1" \
   | "$sel" check-run zannagh/demo --default-branch main; }
 events() { printf '[{"event":"%s"}]' "$1" | "$sel" check-events; }
+moved_at() { # RUN_CREATED_AT CHANGE_TIME...
+  local run="$1"; shift
+  printf '%s\n' "$@" | jq -R '{event: "base_ref_changed", created_at: .}' | jq -s . | "$sel" check-events "$run"
+}
 expect "base: only into default"     0 "7"                    pulls pulls-default.json
 expect "base: empty list"            1 "no pull request"      pulls pulls-empty.json
 expect "base: non-default base"      1 "#8 into evil"         pulls pulls-other-base.json
@@ -227,6 +231,13 @@ expect "base: run lists another"     1 "another branch"       runprs evil
 expect "base: unchanged"             0 "1"                    events merged
 expect "base: retargeted"            1 "was changed"          events base_ref_changed
 expect "base: auto retargeted"       1 "was changed"          events automatic_base_change_succeeded
+expect "base: run after the change"  0 "1"                    moved_at 2026-12-26T23:57:57Z 2026-12-26T23:49:29Z
+expect "base: run before the change" 1 "was changed"          moved_at 2026-12-26T23:40:00Z 2026-12-26T23:49:29Z
+expect "base: run 59 s after"        1 "was changed"          moved_at 2026-12-26T23:50:28Z 2026-12-26T23:49:29Z
+expect "base: run 60 s after"        0 "1"                    moved_at 2026-12-26T23:50:29Z 2026-12-26T23:49:29Z
+expect "base: run between changes"   1 "was changed"          moved_at 2026-12-26T12:00:00Z 2026-12-26T11:00:00Z 2026-12-26T13:00:00Z
+expect "base: run time unknown"      1 "was changed"          moved_at "" 2026-12-26T23:49:29Z
+expect "base: change time unknown"   1 "was changed"          moved_at 2026-12-26T23:57:57Z ""
 expect "fork head repository"        1 "fork"                 runchk run-fork.json
 expect "API error (run)"             1 "Bad credentials"      runchk api-error.json
 expect "garbage input"               1 "not JSON"             garbage
