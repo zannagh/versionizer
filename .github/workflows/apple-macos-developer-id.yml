@@ -99,7 +99,7 @@ on:
         description: 'Password of DEVID_P12'
         required: true
       DEVID_PROFILES:
-        description: 'One line for every app or extension that needs one: base64 of its Developer ID provisioning profile'
+        description: 'One line for every app, extension, XPC service or system extension that needs one: base64 of its Developer ID provisioning profile'
         required: false
 
 permissions: {}

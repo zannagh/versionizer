@@ -689,7 +689,12 @@ Two reusable workflows build and sign Apple apps on macOS runners the caller cho
 
 Signing is manual, with your certificate and profiles; Xcode never talks to your Apple account and creates nothing there. The sign job makes its own keychain under `$RUNNER_TEMP` (random password), puts it first in the user's search list and imports the certificate (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`) and Apple's public intermediate certificates, which it downloads from apple.com and compares with fixed checksums. The App Store Connect API key is only for the upload and is written after all checks; by Apple's documentation the role Developer may upload builds. A clean-up step that always runs puts the search list back and removes the keychain, the profiles, the key file and the archive.
 
-Use a certificate made for CI alone, so that you can revoke it without touching the one on your Mac. Certificates and profiles run out after about a year; the log shows each profile's last day.
+Use a certificate made for CI alone, so that its key is on no other machine. What revoking it does depends on the kind:
+
+- **Apple Distribution** (iOS): you cannot upload with it any more; apps already in the App Store stay. Certificate and profiles run out after about a year.
+- **Developer ID** (macOS): [Apple says](https://developer.apple.com/support/developer-id/) that every app signed with it "can no longer be installed nor launch if it's already installed". Revoke one only if its key was stolen. Only the Account Holder can create one. It lasts longer than a year, and its profiles 18 years; signed apps outlive the certificate, but an app with a profile stops launching when the profile runs out.
+
+The log shows each profile's last day.
 
 Call them from a job on `main` or a release tag only, pinned by **full commit SHA**, with the secrets passed explicitly (no `secrets: inherit`):
 

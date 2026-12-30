@@ -101,9 +101,9 @@ def importing(fresh, make):
 
 
 def profiles(fresh, good, other):
-    def run(*texts):
+    def run(*texts, prepare=lambda app: steps.NAMED):
         app = fresh()
-        app.unpack()
+        app.unpack(prepare(app))
         (app.folder / 'identity').write_text(hashlib.sha1(good.der).hexdigest().upper())
         done = app.run(steps.script(PROFILES), HOME=str(app.folder.parent / 'home'), EXPORT_METHOD='app-store-connect', PROFILES='\n'.join(texts))
         return app, done
@@ -134,6 +134,14 @@ def profiles(fresh, good, other):
     if app.mac:
         expect('no profile for an extension of a Mac app: accepted', done, True)
         expect('no profile at all for a Mac app: accepted', run()[1], True)
+
+        def services(app):
+            app.bundle(app.contents / 'XPCServices/Work.xpc', 'Work', 'org.example.demo.work')
+            app.bundle(app.contents / 'Library/SystemExtensions/Net.systemextension', 'Net', 'org.example.demo.net.filter')
+            return steps.NAMED + '\norg.example.demo.work=none\norg.example.demo.net.filter=none'
+
+        _, done = run(good.profile('org.example.demo.work'), good.profile('org.example.demo.net.filter'), prepare=services)
+        expect('profiles for an XPC service and a system extension: accepted', done, True, 'profile for org.example.demo.net.filter')
     else:
         expect('no profile for an extension: refused', done, False, 'No profile for org.example.demo.share')
 

@@ -578,7 +578,8 @@ jobs:
 
           def main():
               app = only_app(WORK / 'app.xcarchive/Products/Applications')
-              ids = {i.key for i in code_in(app) if i.path.suffix in ('.app', '.appex')}
+              found = [i for i in code_in(app) if i.path.suffix in MUST_NAME]
+              ids, needed = {i.key for i in found}, {i.key for i in found if i.path.suffix in ('.app', '.appex')}
               chosen = {}
               for number, text in enumerate(os.environ['PROFILES'].split(), 1):
                   bundle_id, uuid, file = read(number, text)
@@ -589,8 +590,8 @@ jobs:
                   chosen[bundle_id] = uuid
                   install(uuid, file)
               # A Mac app needs one only for some entitlements; there the export says so.
-              if not MACOS and ids - chosen.keys():
-                  fail(f'No profile for {", ".join(sorted(ids - chosen.keys()))}')
+              if not MACOS and needed - chosen.keys():
+                  fail(f'No profile for {", ".join(sorted(needed - chosen.keys()))}')
               options = {'method': os.environ['EXPORT_METHOD'], 'destination': 'export', 'teamID': TEAM,
                          'signingStyle': 'manual', 'signingCertificate': IDENTITY, 'provisioningProfiles': chosen}
               if options['method'] == 'app-store-connect':
