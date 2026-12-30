@@ -27,6 +27,18 @@ jobs:
       - name: Version calculator
         run: tests/test-next-version.sh "$RUNNER_TEMP/next-version"
 
+  apple-steps:
+    name: Apple workflow steps
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Signing and checking steps on made-up apps
+        run: tests/test-apple-steps.py "$RUNNER_TEMP/apple-steps"
+
   action:
     name: check-pr-title action
     runs-on: ubuntu-24.04

@@ -38,9 +38,10 @@ jobs:
       project: MyApp.xcodeproj
       build-number: ${{ github.run_number }}
       team-id: ABCDE12345
-      # Every app and extension that has an entitlements file.
+      # Every app and extension in the archive, with its entitlements file or none.
       entitlements: |
         com.example.MyApp=MyApp/MyApp.entitlements
+        com.example.MyApp.Widget=none
       # Pushes upload; manual runs upload only when asked.
       upload: ${{ github.event_name == 'push' || inputs.upload }}
       # A few minutes below your runner's own limit, if it has one.

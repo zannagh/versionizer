@@ -679,9 +679,11 @@ Two reusable workflows build and sign Apple apps on a macOS runner the caller ch
 
 `upload: false` (the default) is a dry run: archive, export and check only.
 
-**The key comes after the build.** The archive step builds the app and its dependencies without any secret and unsigned; an ad hoc signature then adds the entitlements, which the export takes over from it. The key, the certificate and the job keychain are created afterwards, for the export, notarization and upload. All steps are still one job of one user: a build script that leaves a process running could read the key later, so call the workflow only for code you trust.
+**The key comes after the build.** The archive step builds the app and its dependencies without any secret and unsigned. An ad hoc signature then adds the entitlements, which the export takes over from it. The key, the certificate and the job keychain are created only afterwards.
 
-**The check** compares the exported app with the archive: valid signature, no entitlement of any app, extension or XPC service lost and, for macOS, the hardened runtime. It fails before anything is uploaded.
+**What a build can still do.** All steps are one job of one user. The steps with secrets take no shell start file, search path, Xcode or file location from what the build put into `GITHUB_ENV` or `GITHUB_PATH`. But a build that leaves a process running, or changes the user's files (the archive, the home folder, programs the user may write to), can still reach the key. Only a second job on a fresh machine would prevent that. Call the workflows only for code and dependencies you trust.
+
+**The check** compares all code in the exported app (extensions, frameworks, helper tools) with the archive: valid signature of your team with a distribution certificate, no entitlement lost or changed and, for macOS, the hardened runtime on every program. It fails before anything is uploaded.
 
 Signing uses Xcode cloud signing (`-allowProvisioningUpdates` with the App Store Connect API key; the key needs the Admin role for cloud-managed distribution certificates). After the archive, each job creates its own keychain under `$RUNNER_TEMP` (random password), prepends it to the user search list and makes it the user's default keychain, so Xcode has a place for any identity it creates. For macOS, a `DEVID_P12` secret imports a Developer ID certificate into that same keychain (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`). A clean-up step that always runs restores the previous default keychain and search list, deletes the job keychain and removes the key file, archive and DerivedData.
 
@@ -700,6 +702,10 @@ jobs:
       scheme: MyApp
       project: MyApp.xcodeproj
       build-number: ${{ github.run_number }}
+      team-id: ABCDE12345
+      entitlements: |
+        com.example.MyApp=MyApp/MyApp.entitlements
+        com.example.MyApp.Widget=none
       upload: true
     secrets:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -719,11 +725,11 @@ See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS wo
 | `export-method` (iOS only) | `app-store-connect` | Also `release-testing` or `enterprise`, which need `upload: false` |
 | `xcode-version` | `''` | Empty uses the runner's selected Xcode. An absolute path (`/Applications/Xcode.app`) or a version (`/Applications/Xcode_<v>.app` must exist). Selected through `DEVELOPER_DIR`, no `sudo` |
 | `build-number` | required | `CFBundleVersion` (1 to 3 dot separated integers), passed as `CURRENT_PROJECT_VERSION=<n>` to `xcodebuild archive`. Your Info.plist must use `$(CURRENT_PROJECT_VERSION)` (Xcode's default) |
-| `team-id` | `''` | Apple team ID, set as `DEVELOPMENT_TEAM` and `teamID` if given |
+| `team-id` | required | Apple team ID; an unsigned archive names none, so the export needs it |
 | `working-directory` | `.` | Directory of the project or workspace |
 | `artifact-name` (macOS only) | `<scheme>-<build-number>` | Name of the uploaded artifact |
 | `upload` | `false` | See above |
-| `entitlements` | `''` | One line per app or extension that has entitlements: `<bundle id>=<file>`, relative to `working-directory`. Needed because an unsigned archive has none; the job fails if the project sets `CODE_SIGN_ENTITLEMENTS` and this is empty. Fills in `$(AppIdentifierPrefix)`, `$(TeamIdentifierPrefix)` (both need `team-id`), `$(CFBundleIdentifier)` and `$(PRODUCT_BUNDLE_IDENTIFIER)` |
+| `entitlements` | required | One line for every app, extension, XPC service and system extension in the archive: `<bundle id>=<file>`, relative to `working-directory`, or `<bundle id>=none`. A command line tool with entitlements by its path inside the app. The job fails if one is not named or if the project's build settings say something else. Fills in `AppIdentifierPrefix`, `TeamIdentifierPrefix`, `CFBundleIdentifier` and `PRODUCT_BUNDLE_IDENTIFIER`; any other variable fails |
 | `timeout-minutes` | `60`, macOS `90` | Limit of the whole job. If your runner ends jobs by itself after some time, stay a few minutes below it, or the clean-up does not run |
 | `notary-timeout` (macOS only) | `1h` | How long `notarytool` waits; must fit into `timeout-minutes` |
 
