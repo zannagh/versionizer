@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Runs the step scripts of the two Apple workflows, taken from the YAML as they are, on small apps built with clang.
+"""Runs the steps of apple-sign.yml, taken from the YAML as they are, on small apps built with clang.
 
 Needs macOS with Xcode's command line tools, no certificate and no keychain. Usage: test-apple-steps.py <work folder>
 """
+import hashlib
+import io
 import json
 import os
 import plistlib
@@ -10,56 +12,62 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-FILES = {'macOS': 'apple-macos-developer-id.yml', 'iOS': 'apple-ios-testflight.yml'}
+TEXT = (Path(__file__).resolve().parent.parent / '.github/workflows/apple-sign.yml').read_text()
 TEAM = 'ABCDE12345'
 SANDBOX = 'com.apple.security.app-sandbox'
+NAMED = 'org.example.demo=app.entitlements\norg.example.demo.share=none'
 failures = []
 
 
-def step(platform, name):
-    """The text of a step of the workflow."""
-    text = (REPO / '.github/workflows' / FILES[platform]).read_text()
-    return re.search(rf'      - name: {re.escape(name)}\n((?:(?!      - name: ).*\n?)*)', text).group(1)
+def literal(text, key):
+    """The first literal block `key: |` in the text."""
+    found = re.search(rf'^( *){key}: \|\n((?:(?:\1  .*)?\n)*)', text, re.M)
+    return textwrap.dedent(found.group(2))
 
 
-def script(platform, name):
-    """The step's run block: all lines indented deeper than its key."""
-    block = re.match(r'(?:(?: {10}.*)?\n)*', step(platform, name).split('        run: |\n', 1)[1]).group(0)
-    return textwrap.dedent(block)
+def script(name):
+    return literal(TEXT[TEXT.index(f'- name: {name}\n'):], 'run')
 
 
-def expect(name, done, code, text=''):
-    out = done.stdout + done.stderr
-    good = (done.returncode == 0) == (code == 0) and text in out
+def note(name, good, details=''):
     print(('ok    ' if good else 'FAIL  ') + name)
     if not good:
-        print(textwrap.indent(f'exit {done.returncode}, expected {code} and "{text}"\n{out}', '      '))
+        print(textwrap.indent(details, '      '))
         failures.append(name)
 
 
+def expect(name, done, good, text=''):
+    out = done.stdout + done.stderr
+    note(name, (done.returncode == 0) == good and text in out, f'exit {done.returncode}, expected "{text}"\n{out}')
+
+
+def codesign(*arguments):
+    return subprocess.run(['/usr/bin/codesign', *map(str, arguments)], capture_output=True)
+
+
 class App:
-    """An archive with an app, an extension, a framework and a helper tool, all unsigned."""
+    """What the build job hands over: an unsigned app with an extension and a universal helper tool."""
 
     def __init__(self, folder, platform):
-        self.folder, self.platform = folder, platform
-        self.mac = platform == 'macOS'
-        self.root = folder / 'app.xcarchive/Products/Applications/Demo App.app'
+        self.folder, self.platform, self.mac = folder, platform, platform == 'macOS'
+        self.root = folder / 'built/app.xcarchive/Products/Applications/Demo App.app'
         self.contents = self.root / 'Contents' if self.mac else self.root
         self.targets = []
         self.bundle(self.root, 'Demo', 'org.example.demo')
         self.bundle(self.contents / 'PlugIns/Share.appex', 'Share', 'org.example.demo.share')
-        self.binary(self.contents / 'Helpers/tool', universal=True)
-        (folder / 'settings.json').write_text(json.dumps(self.targets))
-        (folder / 'app.entitlements').write_bytes(plistlib.dumps({
-            SANDBOX: True, 'keychain-access-groups': ['$(AppIdentifierPrefix)${CFBundleIdentifier}']}))
+        self.binary(self.contents / 'Helpers/tool', '-arch', 'arm64', '-arch', 'x86_64')
+        self.entitlements({SANDBOX: True, 'keychain-access-groups': ['$(AppIdentifierPrefix)${CFBundleIdentifier}']})
+        self.signed = folder / 'app.xcarchive/Products/Applications' / self.root.name
 
-    def binary(self, path, universal=False):
+    def entitlements(self, values):
+        (self.folder / 'app.entitlements').write_bytes(plistlib.dumps(values))
+
+    def binary(self, path, *arches):
         path.parent.mkdir(parents=True, exist_ok=True)
-        arches = ['-arch', 'arm64'] + (['-arch', 'x86_64'] if universal else [])
         source = self.folder / 'main.c'
         source.write_text('int main(void) { return 0; }\n')
         subprocess.run(['clang', *arches, str(source), '-o', str(path)], check=True)
@@ -67,141 +75,138 @@ class App:
     def bundle(self, root, name, bundle_id):
         inner = root / 'Contents' if self.mac else root
         self.binary(inner / 'MacOS' / name if self.mac else inner / name)
-        (inner / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': bundle_id, 'CFBundleExecutable': name}))
-        self.targets.append({'target': name, 'buildSettings': {
-            'PRODUCT_BUNDLE_IDENTIFIER': bundle_id, 'EXECUTABLE_NAME': name, 'SRCROOT': str(self.folder)}})
+        (inner / 'Info.plist').write_bytes(plistlib.dumps(
+            {'CFBundleIdentifier': bundle_id, 'CFBundleExecutable': name, 'CFBundleVersion': '42'}))
+        self.targets.append({'id': bundle_id, 'name': name, 'file': '', 'generated': []})
 
-    def setting(self, target, **values):
-        next(t for t in self.targets if t['target'] == target)['buildSettings'].update(values)
-        (self.folder / 'settings.json').write_text(json.dumps(self.targets))
-
-    def run(self, text, **extra):
+    def run(self, source, **extra):
         path = self.folder / 'step.py'
-        path.write_text(text)
-        env = {**os.environ, 'WORK_DIR': str(self.folder), 'TEAM_ID': TEAM, 'PLATFORM': self.platform, **extra}
+        path.write_text(source)
+        env = {**os.environ, 'CODE_PY': literal(TEXT, 'CODE_PY'), 'WORK_DIR': str(self.folder), 'TEAM_ID': TEAM,
+               'PLATFORM': self.platform, 'BUILD_NUMBER': '42', 'SOURCE': '.', **extra}
         return subprocess.run(['/usr/bin/python3', '-I', str(path)], cwd=self.folder, env=env, capture_output=True, text=True)
 
-    def sign(self, named):
-        return self.run(script(self.platform, 'Add the entitlements to the archive'), ENTITLEMENTS=named)
+    def unpack(self, named=NAMED, extra=(), **env):
+        """Packs like the build job, plus `extra` tar members, and runs the sign job's first own step."""
+        (self.folder / 'built/targets.json').write_text(json.dumps(self.targets))
+        tar = self.folder / 'archive.tar'
+        subprocess.run(['tar', '-C', str(self.folder / 'built'), '-cf', str(tar), 'targets.json', 'app.xcarchive'],
+                       env={**os.environ, 'COPYFILE_DISABLE': '1'}, check=True)
+        with tarfile.open(tar, 'a') as archive:
+            for name, link in extra:
+                member = tarfile.TarInfo(name)
+                if link:
+                    member.type, member.linkname = tarfile.SYMTYPE, link
+                archive.addfile(member, io.BytesIO())
+        values = {'ENTITLEMENTS': named, 'SHA256': hashlib.sha256(tar.read_bytes()).hexdigest(), **env}
+        return self.run(script('Unpack, compare and add the entitlements'), **values)
 
     def export(self):
-        """What the export leaves: here simply a copy."""
-        for old in ('export', 'check'):
-            if (self.folder / old).exists():
-                shutil.rmtree(self.folder / old)
+        """What the export leaves: here simply a copy of the ad hoc signed app."""
         target = self.folder / ('export' if self.mac else 'export/Payload') / self.root.name
-        shutil.copytree(self.root, target, symlinks=True)
+        shutil.copytree(self.signed, target, symlinks=True)
         return target
 
-    def check(self, fakes=None, signer='Developer ID Application: Demo'):
+    def check(self, fake=None, signer=None):
         """Runs the check. A stand-in codesign adds the team and signer that only an Apple certificate can give."""
+        signer = signer or ('Developer ID Application: Demo' if self.mac else 'Apple Distribution: Demo')
         if not self.mac:
-            subprocess.run(['zip', '-qr', '../Demo.ipa', '.'], cwd=self.folder / 'export', check=True)
+            subprocess.run(['zip', '-qry', '../Demo.ipa', '.'], cwd=self.folder / 'export', check=True)
             shutil.move(str(self.folder / 'Demo.ipa'), str(self.folder / 'export/Demo.ipa'))
         tools = self.folder / 'tools'
         tools.mkdir(exist_ok=True)
-        text = '#!/bin/bash\n' + (fakes or (
+        (tools / 'codesign').write_text('#!/bin/bash\n' + (fake or (
             '/usr/bin/codesign "$@"; rc=$?\n'
-            f'if [ "$1" = -dvv ]; then echo "TeamIdentifier={TEAM}" >&2; echo "Authority={signer}" >&2; fi\nexit $rc\n'))
-        (tools / 'codesign').write_text(text)
+            f'if [ "$1" = -dvv ]; then echo "TeamIdentifier={TEAM}" >&2; echo "Authority={signer}" >&2; fi\nexit $rc\n')))
         (tools / 'codesign').chmod(0o755)
-        source = script(self.platform, 'Check the signed app')
-        assert "'/usr/bin:/bin" in source
-        return self.run(source.replace("'/usr/bin:/bin", f"'{tools}:/usr/bin:/bin", 1))
+        return self.run(script('Check the signed app'), PATH=f'{tools}:/usr/bin:/bin')
 
 
-NAMED = 'org.example.demo=app.entitlements\norg.example.demo.share=none'
-
-
-def signing(fresh):
-    expect('all named: signs', fresh().sign(NAMED), 0, '2 entitlements')
+def unpacking(fresh):
     app = fresh()
-    app.sign(NAMED)
-    held = plistlib.loads(subprocess.run(['codesign', '-d', '--entitlements', '-', '--xml', str(app.root)], capture_output=True).stdout)
-    expect('both kinds of variables are filled in', subprocess.CompletedProcess([], 0, str(held), ''), 0, f'{TEAM}.org.example.demo')
-    helper = subprocess.run(['codesign', '--verify', '--strict', '--all-architectures', str(app.contents / 'Helpers/tool')], capture_output=True, text=True)
-    expect('a universal helper tool is signed', helper, 0)
-    expect('a forgotten extension is refused', fresh().sign('org.example.demo=app.entitlements'), 1, 'org.example.demo.share')
-    expect('an unknown id is refused', fresh().sign(NAMED + '\norg.example.other=none'), 1, 'org.example.other')
+    (app.contents / 'link').symlink_to('Info.plist')
+    expect('all named, a link inside the app: signs', app.unpack(), True, 'Demo App.app: app.entitlements')
+    held = codesign('-d', '--entitlements', '-', '--xml', app.signed).stdout
+    note('both kinds of variables are filled in', f'{TEAM}.org.example.demo<'.encode() in held, str(held))
+    tool = app.signed / app.contents.relative_to(app.root) / 'Helpers/tool'
+    note('a universal helper tool is signed', codesign('--verify', '--strict', '--all-architectures', tool).returncode == 0)
+    expect('another checksum is refused', fresh().unpack(SHA256='0' * 64), False, 'not the one')
+    expect('another build number is refused', fresh().unpack(BUILD_NUMBER='43'), False, 'build number 42')
+    expect('a forgotten extension is refused', fresh().unpack('org.example.demo=app.entitlements'), False, 'org.example.demo.share')
+    expect('an unknown id is refused', fresh().unpack(NAMED + '\norg.example.other=none'), False, 'org.example.other')
     app = fresh()
-    app.setting('Share', CODE_SIGN_ENTITLEMENTS='Share.entitlements')
-    expect('none, but the project has a file: refused', app.sign(NAMED), 1, 'Share.entitlements')
-    app = fresh()
-    (app.folder / 'app.entitlements').write_bytes(plistlib.dumps({'group': '${MY_GROUP}'}))
-    expect('an unknown variable is refused', app.sign(NAMED), 1, '${MY_GROUP}')
+    app.targets[1]['file'] = 'Share.entitlements'
+    expect('none, but the project has a file: refused', app.unpack(), False, 'Share.entitlements')
     app = fresh()
     app.targets.pop()
-    app.setting('Demo')
-    expect('none for a target Xcode does not list: a warning', app.sign(NAMED), 0, '::warning::org.example.demo.share')
+    expect('none for a target Xcode does not list: a warning', app.unpack(), True, '::warning::org.example.demo.share')
     app = fresh()
-    (app.folder / 'settings.json').write_text('')
-    expect('no build settings: refused', app.sign(NAMED), 1, 'No build settings')
+    app.targets.clear()
+    expect('no build settings: refused', app.unpack(), False, 'No build settings')
+    app = fresh()
+    app.entitlements({'group': '${MY_GROUP}'})
+    expect('an unknown variable is refused', app.unpack(), False, '${MY_GROUP}')
+    app = fresh()
+    codesign('-f', '-s', '-', '--entitlements', app.folder / 'app.entitlements', app.contents / 'PlugIns/Share.appex')
+    expect('entitlements the build gave itself are refused', app.unpack(), False, 'came with entitlements')
+
+
+def hostile_tars(fresh):
+    inside = 'app.xcarchive/Products/'
+    for name, extra in {
+        'a path upwards': [('app.xcarchive/../../out', None)],
+        'an absolute path': [('/tmp/out', None)],
+        'another folder': [('keys/out', None)],
+        'an absolute link': [(inside + 'a', '/etc')],
+        'a link to the outside': [(inside + 'a', '../../keys')],
+        'a file through a link': [(inside + 'a', 'Applications'), (inside + 'a/out', None)],
+        'a file through a link in other letters': [(inside + 'a', 'Applications'), (inside + 'A/out', None)],
+    }.items():
+        expect(f'{name} in the tar is refused', fresh().unpack(extra=extra), False, 'does not belong')
 
 
 def checking(fresh, mac):
-    signer = 'Developer ID Application: Demo' if mac else 'Apple Distribution: Demo'
-
     def signed():
         app = fresh()
-        app.sign(NAMED)
+        app.unpack()
         return app, app.export()
 
     app, _ = signed()
-    expect('a correct export passes', app.check(signer=signer), 0, 'pieces of code checked')
+    expect('a correct export passes', app.check(), True, 'pieces of code checked')
     if mac:
-        bad = sum(app.check(signer=signer).returncode != 0 for _ in range(30))
-        expect('and passes 30 times in a row', subprocess.CompletedProcess([], bad, f'{bad} failed', ''), 0)
+        bad = sum(app.check().returncode != 0 for _ in range(30))
+        note('and passes 30 times in a row', bad == 0, f'{bad} failed')
     app, out = signed()
-    subprocess.run(['codesign', '-f', '-s', '-', '--options', 'runtime', str(out)], capture_output=True)
-    expect('lost entitlements are found', app.check(signer=signer), 1, f'lost the entitlement {SANDBOX}')
+    codesign('-f', '-s', '-', '--options', 'runtime', out)
+    expect('lost entitlements are found', app.check(), False, f'lost the entitlement {SANDBOX}')
     app, _ = signed()
-    expect('an ad hoc export is refused', app.check(fakes='exec /usr/bin/codesign "$@"\n'), 1, 'no certificate')
+    expect('an ad hoc export is refused', app.check(fake='exec /usr/bin/codesign "$@"\n'), False, 'no certificate')
     app, _ = signed()
-    expect('another certificate is refused', app.check(signer='Apple Development: Demo'), 1, 'not by')
+    expect('another certificate is refused', app.check(signer='Apple Development: Demo'), False, 'not by')
     app, _ = signed()
     broken = '[ "$2" = --entitlements ] && exit 1\nexec /usr/bin/codesign "$@"\n'
-    expect('a failing tool fails the check', app.check(fakes=broken), 1, '::error::')
+    expect('a failing tool fails the check', app.check(fake=broken), False, '::error::')
     if mac:
         app, out = signed()
-        subprocess.run(['codesign', '-f', '-s', '-', str(out / 'Contents/Helpers/tool')], capture_output=True)
-        subprocess.run(['codesign', '-f', '-s', '-', '--options', 'runtime', '--preserve-metadata=entitlements', str(out)], capture_output=True)
-        expect('a helper without the hardened runtime is found', app.check(signer=signer), 1, 'Helpers/tool has no hardened runtime')
+        codesign('-f', '-s', '-', out / 'Contents/Helpers/tool')
+        codesign('-f', '-s', '-', '--options', 'runtime', '--preserve-metadata=entitlements', out)
+        expect('a helper without the hardened runtime is found', app.check(), False, 'Helpers/tool has no hardened runtime')
 
 
-def generated(fresh):
-    app = fresh()
-    app.setting('Share', ENABLE_APP_SANDBOX='YES')
-    expect('sandbox by a setting, no file: refused', app.sign(NAMED), 1, 'ENABLE_APP_SANDBOX')
-
-
-def isolation(work):
-    """No step with a secret takes the shell, the search path or the paths of its files from what a build could set."""
-    trap = work / 'trap.sh'
-    trap.write_text('echo TRAPPED\n')
-    for platform, name in FILES.items():
-        text = (REPO / '.github/workflows' / name).read_text()
-        after = text.split('      - name: Add the entitlements to the archive\n')[1]
-        for title, body in re.findall(r'      - name: (.*)\n((?:(?!      - name: ).*\n?)*)', after):
-            if 'secrets.' not in body:
-                continue
-            safe = ('shell: /bin/bash -p ' in body and 'export PATH=/usr/bin:' in body
-                    and 'WORK_DIR: ${{ runner.temp }}' in body and 'DEVELOPER_DIR: ${{ steps.' in body)
-            expect(f'{platform}: "{title}" is closed to the build', subprocess.CompletedProcess([], 0 if safe else 1, '', ''), 0)
-        before = text.split('      - name: Add the entitlements to the archive\n')[0].split('\n    steps:\n')[1]
-        expect(f'{platform}: no secret before the build', subprocess.CompletedProcess([], 'secrets.' in before, '', ''), 0)
-    probe = subprocess.run(['/bin/bash', '-p', '-c', 'echo clean'], env={'BASH_ENV': str(trap)}, capture_output=True, text=True)
-    expect('bash -p ignores BASH_ENV', subprocess.CompletedProcess([], 'TRAPPED' in probe.stdout, probe.stdout, ''), 0, 'clean')
+def split():
+    """The build job has no way to a secret, and the sign job runs nothing of the repository."""
+    build, sign = TEXT.split('\n  sign:\n')
+    build = build[build.index('\n  build:\n'):]
+    note('the build job names no secret and no environment', 'secrets.' not in build and 'environment:' not in build)
+    note('the sign job builds nothing', not re.search(r'xcodebuild (?!-exportArchive)|working-directory: \$|uses: \./', sign))
 
 
 def main():
     work = Path(sys.argv[1]).resolve()
     work.mkdir(parents=True, exist_ok=True)
     count = iter(range(1000))
-    for name in ('Add the entitlements to the archive', 'Check the signed app'):
-        same = script('macOS', name).strip() == script('iOS', name).strip()
-        expect(f'"{name}" is the same in both workflows', subprocess.CompletedProcess([], not same, '', ''), 0)
-    isolation(work)
-    for platform in FILES:
+    split()
+    for platform in ('macOS', 'iOS'):
         print(f'== {platform}')
 
         def fresh():
@@ -209,10 +214,13 @@ def main():
             folder.mkdir()
             return App(folder, platform)
 
-        signing(fresh)
+        unpacking(fresh)
         checking(fresh, platform == 'macOS')
         if platform == 'macOS':
-            generated(fresh)
+            hostile_tars(fresh)
+            app = fresh()
+            app.targets[1]['generated'] = ['ENABLE_APP_SANDBOX']
+            expect('sandbox by a setting, no file: refused', app.unpack(), False, 'ENABLE_APP_SANDBOX')
     print(f'{len(failures)} failed')
     sys.exit(1 if failures else 0)
 

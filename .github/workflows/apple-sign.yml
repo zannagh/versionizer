@@ -1,0 +1,569 @@
+name: Apple sign (internal)
+
+# The two jobs behind apple-ios-testflight.yml and apple-macos-developer-id.yml.
+# Call those, not this file.
+# build: archives the app unsigned, without any secret or environment.
+# sign:  on a machine of its own, takes the archive and the entitlements files of
+#        the same commit as data, signs, checks and uploads. Runs nothing of the app.
+
+on:
+  workflow_call:
+    inputs:
+      platform: { type: string, required: true } # iOS or macOS
+      build-runs-on: { type: string, required: true }
+      sign-runs-on: { type: string, required: true }
+      environment: { type: string, required: true }
+      scheme: { type: string, required: true }
+      project: { type: string, required: false, default: '' }
+      workspace: { type: string, required: false, default: '' }
+      configuration: { type: string, required: false, default: 'Release' }
+      export-method: { type: string, required: true }
+      xcode-version: { type: string, required: false, default: '' }
+      build-number: { type: string, required: true }
+      team-id: { type: string, required: true }
+      entitlements: { type: string, required: true }
+      working-directory: { type: string, required: false, default: '.' }
+      artifact-name: { type: string, required: false, default: '' }
+      upload: { type: boolean, required: false, default: false }
+      timeout-minutes: { type: number, required: false, default: 60 }
+      notary-timeout: { type: string, required: false, default: '30m' }
+    secrets:
+      ASC_KEY_ID: { required: true }
+      ASC_ISSUER_ID: { required: true }
+      ASC_KEY_P8: { required: true }
+      DEVID_P12: { required: false }
+      DEVID_P12_PASSWORD: { required: false }
+
+permissions: {}
+
+env:
+  # One job per platform, scheme and build number of a run.
+  ARCHIVE: unsigned-${{ inputs.platform }}-${{ inputs.scheme }}-${{ inputs.build-number }}
+
+jobs:
+  build:
+    name: Build (no secrets)
+    runs-on: ${{ fromJSON(inputs.build-runs-on) }}
+    permissions:
+      contents: read
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Refuse untrusted triggers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REPO_IS_FORK: ${{ github.event.repository.fork }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request*)
+              echo "::error::Apple signing never runs on $EVENT_NAME events."
+              exit 1 ;;
+          esac
+          if [ "$REPO_IS_FORK" = "true" ]; then
+            echo "::error::$REPO is a fork; Apple signing runs only in the original repository."
+            exit 1
+          fi
+          if [ -n "$RUN_HEAD_REPO" ] && [ "$RUN_HEAD_REPO" != "$REPO" ]; then
+            echo "::error::Triggered by a workflow_run from $RUN_HEAD_REPO, not $REPO."
+            exit 1
+          fi
+
+      - name: Check the inputs
+        env:
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          EXPORT_METHOD: ${{ inputs.export-method }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+          UPLOAD: ${{ inputs.upload }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if { [ -n "$PROJECT" ] && [ -n "$WORKSPACE" ]; } || [ -z "$PROJECT$WORKSPACE" ]; then
+            fail "Set exactly one of project and workspace."
+          fi
+          [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "build-number must be 1 to 3 dot separated integers."
+          [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || fail "team-id must be a 10 character Apple team ID."
+          case "$EXPORT_METHOD" in
+            app-store-connect|developer-id) ;;
+            release-testing|enterprise) [ "$UPLOAD" != "true" ] || fail "upload needs export-method app-store-connect." ;;
+            *) fail "Unsupported export-method: $EXPORT_METHOD" ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &xcode
+        name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+        run: |
+          case "$XCODE_VERSION" in *$'\n'*|*$'\r'*) echo "::error::xcode-version must be a single line."; exit 1 ;; esac
+          if [ -n "$XCODE_VERSION" ]; then
+            app="$XCODE_VERSION"
+            [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
+            [ -d "$app/Contents/Developer" ] || { echo "::error::No Xcode at $app."; exit 1; }
+            echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+
+      - name: Archive without signing
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          PLATFORM: ${{ inputs.platform }}
+          PROJECT: ${{ inputs.project }}
+          WORKSPACE: ${{ inputs.workspace }}
+          SCHEME: ${{ inputs.scheme }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          TEAM_ID: ${{ inputs.team-id }}
+        run: |
+          mkdir -p "$WORK_DIR"
+          container=(-project "$PROJECT")
+          if [ -n "$WORKSPACE" ]; then container=(-workspace "$WORKSPACE"); fi
+          build=(archive "${container[@]}"
+            -scheme "$SCHEME"
+            -configuration "$CONFIGURATION"
+            -destination "generic/platform=$PLATFORM"
+            -archivePath "$WORK_DIR/app.xcarchive"
+            -derivedDataPath "$WORK_DIR/DerivedData"
+            "CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
+            "DEVELOPMENT_TEAM=$TEAM_ID"
+            CODE_SIGNING_ALLOWED=NO)
+          xcodebuild "${build[@]}"
+          xcodebuild "${build[@]}" -showBuildSettings -json > "$WORK_DIR/settings.json"
+
+      - name: Pack the archive
+        id: pack
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+        run: |
+          # What Xcode would have signed each target with, for the sign job to compare with the input entitlements.
+          # Only this leaves the machine, not all settings.
+          sed -n '/^\[/,$p' "$WORK_DIR/settings.json" | jq --arg repo "$GITHUB_WORKSPACE/" '
+            [.[].buildSettings | {
+              id: .PRODUCT_BUNDLE_IDENTIFIER, name: .EXECUTABLE_NAME,
+              file: ((.CODE_SIGN_ENTITLEMENTS // "") as $f
+                | if $f == "" then "" elif $f | startswith("/") then $f else .SRCROOT + "/" + $f end | ltrimstr($repo)),
+              generated: (with_entries(select((.value | IN("", "NO") | not) and (.key | test("^(ENABLE_(APP_SANDBOX|USER_SELECTED_FILES|(INCOMING|OUTGOING)_NETWORK_CONNECTIONS|(FILE|RESOURCE)_ACCESS_.+)|RUNTIME_EXCEPTION_.+|AUTOMATION_APPLE_EVENTS|REGISTER_APP_GROUPS)$")))) | keys)
+            }]' > "$WORK_DIR/targets.json"
+          # One tar: an artifact alone would lose links and permissions.
+          COPYFILE_DISABLE=1 tar -C "$WORK_DIR" -cf "$WORK_DIR/archive.tar" targets.json app.xcarchive
+          echo "sha256=$(shasum -a 256 "$WORK_DIR/archive.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Hand over to the sign job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ runner.temp }}/versionizer-apple/archive.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Clean up
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/versionizer-apple"
+
+  sign:
+    name: Sign
+    needs: build
+    runs-on: ${{ fromJSON(inputs.sign-runs-on) }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      actions: write # deletes the unsigned archive
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      TEAM_ID: ${{ inputs.team-id }}
+      # Shared by the two Python steps below.
+      CODE_PY: |
+        import hashlib, json, os, plistlib, re, subprocess, sys, tarfile, unicodedata
+        from pathlib import Path
+
+        WORK, TEAM, MACOS = Path(os.environ['WORK_DIR']), os.environ['TEAM_ID'], os.environ['PLATFORM'] == 'macOS'
+        MUST_NAME = ('.app', '.appex', '.xpc', '.systemextension')
+
+        def fail(message):
+            print(f'::error::{message}')
+            sys.exit(1)
+
+        def run(*command):
+            done = subprocess.run(command, capture_output=True)
+            if done.returncode != 0:
+                fail(f'{" ".join(command[:3])} … {command[-1]}: {done.stderr.decode(errors="replace").strip()}')
+            return done
+
+        def entitlements(path):
+            """What the signature holds; {} for a signature without any and for unsigned code."""
+            if subprocess.run(['codesign', '-d', str(path)], capture_output=True).returncode != 0:
+                return {}
+            out = run('codesign', '-d', '--entitlements', '-', '--xml', str(path)).stdout
+            return plistlib.loads(out) if out.strip() else {}
+
+        def macho_type(path):
+            """The Mach-O file type (2: a program); None for any other file."""
+            with open(path, 'rb') as f:
+                head = f.read(16)
+                if head[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf') and 0 < int.from_bytes(head[4:8], 'big') < 20:
+                    f.seek(8)
+                    entry = f.read(24)
+                    f.seek(int.from_bytes(entry[8:16] if head[3] == 0xbf else entry[8:12], 'big'))
+                    head = f.read(16)
+            return int.from_bytes(head[12:16], 'little') if head[:4] in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe') else None
+
+        class Code:
+            """A bundle with a program or library, or a single Mach-O file. key: the bundle id, else the path inside the app."""
+            def __init__(self, path, key, kind):
+                self.path, self.key, self.kind = path, key, kind
+
+        def code_in(app):
+            """All code of the app, the innermost first: a signature covers what is inside."""
+            files = [Path(d, f) for d, _, names in os.walk(app) for f in names if not Path(d, f).is_symlink()]
+            found, mains = [], set()
+            for info in (f for f in files if f.name == 'Info.plist'):
+                at = info.parent
+                root, programs = (at.parent, at / 'MacOS') if at.name == 'Contents' else (at, at)
+                if at.name == 'Resources' and at.parent.parent.name == 'Versions':
+                    root = programs = at.parent
+                plist = plistlib.loads(info.read_bytes())
+                main = programs / plist.get('CFBundleExecutable', '')
+                if main.is_file() and macho_type(main) is not None:
+                    mains.add(main)
+                    key = plist.get('CFBundleIdentifier', '') if root.suffix in MUST_NAME else str(root.relative_to(app))
+                    found.append(Code(root, key, macho_type(main)))
+            found += [Code(f, str(f.relative_to(app)), macho_type(f)) for f in files if f not in mains and macho_type(f) is not None]
+            return sorted(found, key=lambda c: -len(c.path.parts))
+
+        def only_app(folder):
+            apps = sorted(folder.glob('*.app'))
+            if len(apps) != 1:
+                fail(f'{len(apps)} apps in {folder.name}, expected one.')
+            return apps[0]
+    steps:
+      - name: Checkout as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - *xcode
+
+      - name: Fetch the unsigned archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ runner.temp }}/versionizer-apple
+
+      - name: Unpack, compare and add the entitlements
+        shell: /usr/bin/python3 -I {0}
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+          SOURCE: ${{ inputs.working-directory }}
+        run: |
+          import os
+          exec(os.environ['CODE_PY'])
+
+          def unpack(tar):
+              """Only files, folders and links that stay inside; nothing is written through a link."""
+              def folded(path):
+                  return unicodedata.normalize('NFD', path).casefold()
+
+              with tarfile.open(tar) as archive:
+                  members = archive.getmembers()
+                  links = {folded(m.name) for m in members if m.issym()}
+                  for m in members:
+                      parts = m.name.split('/')
+                      inside = parts[0] in ('app.xcarchive', 'targets.json') and '..' not in parts
+                      if m.issym():
+                          target = os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname))
+                          inside = inside and not m.linkname.startswith('/') and target.split('/')[0] == 'app.xcarchive'
+                      through = any(folded('/'.join(parts[:i])) in links for i in range(1, len(parts)))
+                      if not inside or through or not (m.isfile() or m.isdir() or m.issym()):
+                          fail(f'The archive holds something that does not belong there: {m.name}')
+                      m.mode &= 0o755
+                  archive.extractall(WORK, members)
+
+          def parse_input(text):
+              named = {}
+              for line in filter(None, map(str.strip, text.splitlines())):
+                  key, _, value = (part.strip() for part in line.partition('='))
+                  if not key or not value:
+                      fail(f'entitlements: "{line}" is not <bundle id>=<file> or <bundle id>=none')
+                  named[key] = value
+              return named
+
+          def filled(path, bundle_id):
+              file = Path(os.environ['SOURCE'], path)
+              if not file.is_file():
+                  fail(f'entitlements: no file {file}')
+              text = file.read_text()
+              for name, value in {'AppIdentifierPrefix': TEAM + '.', 'TeamIdentifierPrefix': TEAM + '.',
+                                  'CFBundleIdentifier': bundle_id, 'PRODUCT_BUNDLE_IDENTIFIER': bundle_id}.items():
+                  text = text.replace(f'$({name})', value).replace('${' + name + '}', value)
+              left = re.search(r'\$[({][^)}]*.', text)
+              if left:
+                  fail(f'{file}: a variable that cannot be filled in: {left.group(0)}')
+              return plistlib.loads(text.encode())
+
+          def compare_with_project(targets, named, items):
+              """What Xcode would have signed each target with must not be missing in the input."""
+              if not targets:
+                  fail('No build settings to compare the input entitlements with.')
+              for key in named.keys() - {t['id'] for t in targets}:
+                  if named[key] == 'none':
+                      print(f'::warning::{key}: Xcode lists no build settings for it, so "none" is taken on trust.')
+              for target in targets:
+                  item = next((i for i in items if i.key == target['id'] or i.path.name == target['name']), None)
+                  if item is None:
+                      continue
+                  given = named.get(item.key, 'none')
+                  if target['file'] and (given == 'none' or os.path.normpath(os.path.join(os.environ['SOURCE'], given)) != os.path.normpath(target['file'])):
+                      fail(f'{item.key}: the project signs with {target["file"]}, the input entitlements says {given}')
+                  if MACOS and target['generated'] and given == 'none':
+                      fail(f'{item.key}: {", ".join(target["generated"])} add entitlements; write them into a file and name it')
+                  if MACOS and 'ENABLE_APP_SANDBOX' in target['generated'] and filled(given, item.key).get('com.apple.security.app-sandbox') is not True:
+                      fail(f'{item.key}: ENABLE_APP_SANDBOX is set, but {given} has no com.apple.security.app-sandbox')
+
+          def main():
+              tar = WORK / 'archive.tar'
+              # Guards the transport only: the build job computed it.
+              if hashlib.sha256(tar.read_bytes()).hexdigest() != os.environ['SHA256']:
+                  fail('The archive is not the one the build job handed over.')
+              unpack(tar)
+              app = only_app(WORK / 'app.xcarchive/Products/Applications')
+              items, named = code_in(app), parse_input(os.environ['ENTITLEMENTS'])
+              missing = [i.key for i in items if i.path.suffix in MUST_NAME and i.key not in named]
+              if missing:
+                  fail('Name these in the input entitlements, with their file or none: ' + ', '.join(missing))
+              unknown = named.keys() - {i.key for i in items}
+              if unknown:
+                  fail('entitlements names what is not in the archive: ' + ', '.join(sorted(unknown)))
+              version = plistlib.loads((app / ('Contents/Info.plist' if MACOS else 'Info.plist')).read_bytes()).get('CFBundleVersion')
+              if version != os.environ['BUILD_NUMBER']:
+                  fail(f'The app has build number {version}, not {os.environ["BUILD_NUMBER"]}; does its Info.plist use CURRENT_PROJECT_VERSION?')
+              compare_with_project(json.loads((WORK / 'targets.json').read_text()), named, items)
+              # The export takes the entitlements from the archived app's signature. An ad hoc one needs no certificate. They
+              # come from the repository's files alone, never from what the build left in a signature.
+              for item in items:
+                  given = named.get(item.key, 'none')
+                  if given == 'none' and entitlements(item.path):
+                      fail(f'{item.key} came with entitlements of its own; name a file for it')
+                  command = ['codesign', '--force', '--sign', '-', '--timestamp=none'] + (['--options', 'runtime'] if MACOS else [])
+                  if given != 'none':
+                      (WORK / 'entitlements.plist').write_bytes(plistlib.dumps(filled(given, item.key)))
+                      command += ['--entitlements', str(WORK / 'entitlements.plist')]
+                  run(*command, str(item.path))
+                  print(f'{item.path.relative_to(app.parent)}: {given}')
+
+          main()
+
+      - name: Write the export options and the App Store Connect API key
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          EXPORT_METHOD: ${{ inputs.export-method }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          plist="$WORK_DIR/ExportOptions.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert method -string "$EXPORT_METHOD" "$plist"
+          plutil -insert destination -string export "$plist"
+          plutil -insert signingStyle -string automatic "$plist"
+          plutil -insert teamID -string "$TEAM_ID" "$plist"
+          if [ "$EXPORT_METHOD" = "app-store-connect" ]; then
+            plutil -insert manageAppVersionAndBuildNumber -bool NO "$plist"
+          fi
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ]; then
+            echo "::error::ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 must be set."
+            exit 1
+          fi
+          (umask 077 && mkdir "$WORK_DIR/keys" && printf '%s' "$ASC_KEY_P8" | base64 --decode > "$WORK_DIR/keys/AuthKey_$ASC_KEY_ID.p8")
+          if ! grep -q 'PRIVATE KEY' "$WORK_DIR/keys/AuthKey_$ASC_KEY_ID.p8"; then
+            echo "::error::ASC_KEY_P8 is not a base64 encoded .p8 key."
+            exit 1
+          fi
+
+      - name: Create job keychain
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          DEVID_P12: ${{ secrets.DEVID_P12 }}
+          DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD }}
+        run: |
+          keychain="$WORK_DIR/job.keychain-db"
+          password="$(openssl rand -base64 32)"
+          # Saved before any change; the clean-up step restores both. A wiped home may have no default.
+          { security default-keychain -d user || true; } | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychain-default.orig"
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$WORK_DIR/keychains.orig"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          if [ "$PLATFORM" = macOS ] && [ -n "$DEVID_P12" ]; then
+            (umask 077 && printf '%s' "$DEVID_P12" | base64 --decode > "$WORK_DIR/devid.p12")
+            security import "$WORK_DIR/devid.p12" -k "$keychain" -f pkcs12 -P "$DEVID_P12_PASSWORD" -T /usr/bin/codesign
+            rm -f "$WORK_DIR/devid.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          fi
+          search=("$keychain")
+          while IFS= read -r k; do search+=("$k"); done < "$WORK_DIR/keychains.orig"
+          security list-keychains -d user -s "${search[@]}"
+          # Xcode stores any development identity it creates in the default keychain.
+          security default-keychain -d user -s "$keychain"
+
+      - name: Sign and export
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$WORK_DIR/app.xcarchive" \
+            -exportPath "$WORK_DIR/export" \
+            -exportOptionsPlist "$WORK_DIR/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$WORK_DIR/keys/AuthKey_$ASC_KEY_ID.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Check the signed app
+        shell: /usr/bin/python3 -I {0}
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+        run: |
+          # The export signs everything again and could drop an entitlement, the hardened runtime or the right identity
+          # without an error. Any tool that fails here fails the check.
+          import os
+          exec(os.environ['CODE_PY'])
+
+          # The export sets these for distribution, so their values may differ.
+          CHANGES = {'aps-environment', 'com.apple.developer.icloud-container-environment'}
+          AUTHORITY = 'Developer ID Application' if MACOS else 'Distribution'
+
+          def problems(old, new):
+              if not new.exists():
+                  return ['is missing in the export']
+              if subprocess.run(['codesign', '--verify', '--strict', str(new)], capture_output=True).returncode != 0:
+                  return ['has no valid signature']
+              found = []
+              about = run('codesign', '-dvv', str(new)).stderr.decode()  # codesign describes a signature on stderr
+              if f'TeamIdentifier={TEAM}' not in about.splitlines():
+                  found.append(f'is not signed by team {TEAM}')
+              signer = re.search(r'^Authority=(.*)$', about, re.M)
+              if not signer or AUTHORITY not in signer.group(1):
+                  found.append(f'is signed by {signer.group(1) if signer else "no certificate"}, not by {AUTHORITY}')
+              if MACOS and old.kind == 2 and not re.search(r'flags=\S*\([^)]*\bruntime\b', about):
+                  found.append('has no hardened runtime, notarization would refuse it')
+              after = entitlements(new)
+              for key, value in entitlements(old.path).items():
+                  if key not in after and not key.endswith('get-task-allow'):
+                      found.append(f'lost the entitlement {key}')
+                  elif key in after and key not in CHANGES and not key.endswith('get-task-allow') and after[key] != value:
+                      found.append(f'has {key} = {after[key]}, not {value}')
+              return found
+
+          def main():
+              archived = only_app(WORK / 'app.xcarchive/Products/Applications')
+              if MACOS:
+                  exported = only_app(WORK / 'export')
+              else:
+                  packages = list((WORK / 'export').glob('*.ipa'))
+                  if len(packages) != 1:
+                      fail(f'{len(packages)} .ipa files in the export, expected one.')
+                  run('ditto', '-x', '-k', str(packages[0]), str(WORK / 'check'))
+                  exported = only_app(WORK / 'check/Payload')
+              items = code_in(archived)
+              found = [f'{i.path.relative_to(archived.parent)} {p}' for i in items for p in problems(i, exported / i.path.relative_to(archived))]
+              for problem in found:
+                  print(f'::error::{problem}')
+              if found or not items:
+                  fail('The exported app is not what was archived; nothing is uploaded.')
+              print(f'{len(items)} pieces of code checked')
+
+          main()
+
+      - name: Upload to TestFlight
+        if: inputs.upload && inputs.platform == 'iOS'
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          ipa="$(find "$WORK_DIR/export" -maxdepth 1 -name '*.ipa' -print -quit)"
+          API_PRIVATE_KEYS_DIR="$WORK_DIR/keys" xcrun altool --upload-app -f "$ipa" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Notarize and staple
+        if: inputs.upload && inputs.platform == 'macOS'
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          NOTARY_TIMEOUT: ${{ inputs.notary-timeout }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          app="$(find "$WORK_DIR/export" -maxdepth 1 -name '*.app' -print -quit)"
+          auth=(--key "$WORK_DIR/keys/AuthKey_$ASC_KEY_ID.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+          ditto -c -k --keepParent "$app" "$WORK_DIR/notarize.zip"
+          xcrun notarytool submit "$WORK_DIR/notarize.zip" "${auth[@]}" \
+            --wait --timeout "$NOTARY_TIMEOUT" --output-format json > "$WORK_DIR/notary.json" || true
+          status="$(plutil -extract status raw -o - "$WORK_DIR/notary.json" || echo unknown)"
+          if [ "$status" != "Accepted" ]; then
+            id="$(plutil -extract id raw -o - "$WORK_DIR/notary.json" || true)"
+            if [ -n "$id" ]; then xcrun notarytool log "$id" "${auth[@]}" || true; fi
+            echo "::error::Notarization status: $status"
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          # Zip with ditto: upload-artifact drops symlinks and permissions inside the bundle.
+          mkdir -p "$WORK_DIR/dist"
+          ditto -c -k --keepParent "$app" "$WORK_DIR/dist/$(basename "$app" .app).zip"
+
+      - name: Upload the notarized app
+        if: inputs.upload && inputs.platform == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name || format('{0}-{1}', inputs.scheme, inputs.build-number) }}
+          path: ${{ runner.temp }}/versionizer-apple/dist/*.zip
+          if-no-files-found: error
+
+      - name: Clean up
+        if: always()
+        run: |
+          work="${RUNNER_TEMP:?}/versionizer-apple"
+          rm -f "$work"/keys/AuthKey_*.p8 "$work/devid.p12"
+          if [ -s "$work/keychain-default.orig" ]; then
+            security default-keychain -d user -s "$(head -n 1 "$work/keychain-default.orig")" || true
+          fi
+          if [ -f "$work/keychains.orig" ]; then
+            search=()
+            while IFS= read -r k; do search+=("$k"); done < "$work/keychains.orig"
+            security list-keychains -d user -s "${search[@]}" || true
+          fi
+          if [ -e "$work/job.keychain-db" ]; then
+            security delete-keychain "$work/job.keychain-db" || true
+          fi
+          rm -rf -- "$work"
+
+      # After a failure it stays for its one day, so that this job alone can be run again.
+      - name: Delete the unsigned archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API: ${{ github.api_url }}/repos/${{ github.repository }}/actions
+        run: |
+          call() { printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl -fsS --retry 3 -K - "$@"; }
+          for id in $(call "$API/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | jq -r '.artifacts[] | select(.name == env.ARCHIVE) | .id'); do
+            call -X DELETE "$API/artifacts/$id"
+          done

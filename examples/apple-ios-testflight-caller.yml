@@ -4,8 +4,9 @@
 # Setup:
 # - Environment `apple-release`, deployable only from main and release tags,
 #   holding the secrets ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 (base64 .p8).
-# - Repository variable RUNS_ON, a JSON object with a `release` runner, e.g.
-#   {"release": ["self-hosted", "macOS", "release"]}
+# - Repository variable RUNS_ON, a JSON object with a `build` and a `release`
+#   runner, e.g. {"build": ["self-hosted", "macOS"], "release": ["self-hosted", "macOS", "release"]}
+#   The release runner signs: it must be a fresh machine for every job.
 # - Pin the workflow by full commit SHA, never a branch or tag.
 name: TestFlight
 
@@ -29,10 +30,12 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
+      actions: write # deletes the unsigned archive after signing
     # Replace with the full commit SHA of the versionizer release you use.
     uses: zannagh/versionizer/.github/workflows/apple-ios-testflight.yml@0000000000000000000000000000000000000000
     with:
-      runs-on: ${{ toJSON(fromJSON(vars.RUNS_ON).release) }}
+      build-runs-on: ${{ toJSON(fromJSON(vars.RUNS_ON).build) }}
+      sign-runs-on: ${{ toJSON(fromJSON(vars.RUNS_ON).release) }}
       environment: apple-release
       scheme: MyApp
       project: MyApp.xcodeproj
@@ -44,8 +47,6 @@ jobs:
         com.example.MyApp.Widget=none
       # Pushes upload; manual runs upload only when asked.
       upload: ${{ github.event_name == 'push' || inputs.upload }}
-      # A few minutes below your runner's own limit, if it has one.
-      timeout-minutes: 60
     secrets:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
