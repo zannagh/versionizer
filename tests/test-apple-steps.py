@@ -115,7 +115,7 @@ class App:
 
     def shell(self, step, tools, **env):
         """Runs a bash step with stand-ins for the tools that need Apple or GitHub. Returns it and its outputs."""
-        folder, output = self.folder / 'fakes', self.folder / 'output'
+        folder, output = self.folder / 'fakes', self.folder.with_name(self.folder.name + '.output')
         folder.mkdir(exist_ok=True)
         output.write_text('')
         for name, body in tools.items():
@@ -354,4 +354,5 @@ def main():
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == '__main__':
+    main()

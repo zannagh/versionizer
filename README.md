@@ -685,9 +685,11 @@ Two reusable workflows build and sign Apple apps on macOS runners the caller cho
 - It protects the key, not the app: a hostile build or dependency can still get its own code signed and uploaded. It just cannot take the key.
 - The unsigned archive travels as a workflow artifact, with the debug symbols and the paths of the build machine in them. **In a public repository any signed-in GitHub user can download it** until it is deleted: right after signing, or after one day if the sign job fails. Its checksum guards the transport, nothing more.
 
-**The checks.** Before signing: the archive unpacks only inside its folder, its bundle ids are those in `entitlements`, its build number is `build-number`, and the project's build settings ask for no entitlement that `entitlements` leaves out. After signing, all code of the exported app (extensions, frameworks, helper tools): valid signature of your team with a distribution certificate, no entitlement lost or changed and, for macOS, the hardened runtime on every program. Nothing is uploaded before that.
+**The checks.** Before signing: the archive unpacks only inside its folder, its bundle ids are those in `entitlements`, its build number is `build-number`, and the project's build settings ask for no entitlement that `entitlements` leaves out. The `.p12` holds one distribution certificate of your team that macOS accepts, and every profile is of your team, not expired, for an app or extension in the archive and made for that certificate. After signing, all code of the exported app (extensions, frameworks, helper tools): valid signature of your team with a distribution certificate, no entitlement lost or changed and, for macOS, the hardened runtime on every program. Nothing is uploaded before that.
 
-Signing uses Xcode cloud signing (`-allowProvisioningUpdates` with the App Store Connect API key; the key needs the Admin role for cloud-managed distribution certificates). The sign job creates its own keychain under `$RUNNER_TEMP` (random password), prepends it to the user search list and makes it the user's default keychain, so Xcode has a place for any identity it creates. For macOS, a `DEVID_P12` secret imports a Developer ID certificate into that same keychain (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`). A clean-up step that always runs restores the previous default keychain and search list, deletes the job keychain and removes the key file and the archive.
+Signing is manual, with your certificate and profiles; Xcode never talks to your Apple account and creates nothing there. The sign job makes its own keychain under `$RUNNER_TEMP` (random password), puts it first in the user's search list and imports the certificate (`-T /usr/bin/codesign`, partition list `apple-tool:,apple:`) and Apple's public intermediate certificates, which it downloads from apple.com and compares with fixed checksums. The App Store Connect API key is only for the upload and is written after all checks; by Apple's documentation the role Developer may upload builds. A clean-up step that always runs puts the search list back and removes the keychain, the profiles, the key file and the archive.
+
+Use a certificate made for CI alone, so that you can revoke it without touching the one on your Mac. Certificates and profiles run out after about a year; the log shows each profile's last day.
 
 Call them from a job on `main` or a release tag only, pinned by **full commit SHA**, with the secrets passed explicitly (no `secrets: inherit`):
 
@@ -706,18 +708,21 @@ jobs:
       scheme: MyApp
       project: MyApp.xcodeproj
       build-number: ${{ github.run_number }}
-      team-id: ABCDE12345
       entitlements: |
         com.example.MyApp=MyApp/MyApp.entitlements
         com.example.MyApp.Widget=none
       upload: true
     secrets:
+      ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      DIST_P12: ${{ secrets.DIST_P12 }}
+      DIST_P12_PASSWORD: ${{ secrets.DIST_P12_PASSWORD }}
+      DIST_PROFILES: ${{ secrets.DIST_PROFILES }}
 ```
 
-See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS workflow takes the same inputs except `export-method`, plus `artifact-name` and the optional secrets `DEVID_P12` and `DEVID_P12_PASSWORD`.
+See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS workflow takes the same inputs except `export-method`, plus `artifact-name` and `notary-timeout`, and the `DEVID_` secrets instead of the `DIST_` ones.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -729,7 +734,6 @@ See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS wo
 | `export-method` (iOS only) | `app-store-connect` | Also `release-testing` or `enterprise`, which need `upload: false` |
 | `xcode-version` | `''` | Empty uses the runner's selected Xcode. An absolute path (`/Applications/Xcode.app`) or a version (`/Applications/Xcode_<v>.app` must exist). Selected through `DEVELOPER_DIR`, no `sudo` |
 | `build-number` | required | `CFBundleVersion` (1 to 3 dot separated integers), passed as `CURRENT_PROJECT_VERSION=<n>` to `xcodebuild archive`. Your Info.plist must use `$(CURRENT_PROJECT_VERSION)` (Xcode's default) |
-| `team-id` | required | Apple team ID; an unsigned archive names none, so the export needs it |
 | `entitlements` | required | One line for every app, extension, XPC service and system extension in the archive: `<bundle id>=<file>`, relative to `working-directory`, or `<bundle id>=none`. A command line tool with entitlements by its path inside the app. Fills in `AppIdentifierPrefix`, `TeamIdentifierPrefix`, `CFBundleIdentifier` and `PRODUCT_BUNDLE_IDENTIFIER`; any other variable fails |
 | `working-directory` | `.` | Directory of the project or workspace |
 | `artifact-name` (macOS only) | `<scheme>-<build-number>` | Name of the uploaded artifact |
@@ -739,17 +743,21 @@ See `examples/apple-ios-testflight-caller.yml` for the full caller. The macOS wo
 
 | Secret | Meaning |
 |---|---|
-| `ASC_KEY_ID`, `ASC_ISSUER_ID` | App Store Connect API key ID and issuer ID |
+| `ASC_TEAM_ID` | Apple team ID. Not confidential, every signed app shows it; as a secret it stays out of the logs. The build job does not get it, so an Info.plist cannot use `$(DEVELOPMENT_TEAM)` |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID` | App Store Connect API key ID and issuer ID; needed for `upload: true` only |
 | `ASC_KEY_P8` | Base64 of the `.p8` key; written to `$RUNNER_TEMP` with mode 600 |
-| `DEVID_P12`, `DEVID_P12_PASSWORD` (macOS, optional) | Base64 of a Developer ID Application `.p12` and its password |
+| `DIST_P12`, `DIST_P12_PASSWORD` (iOS) | Base64 of a `.p12` with one Apple Distribution certificate and its private key, and its password. Make it with `/usr/bin/openssl`: the import may refuse one made by OpenSSL 3 |
+| `DIST_PROFILES` (iOS) | One line for every app and extension: base64 of its profile (`base64 -i <file>`), made for that certificate |
+| `DEVID_P12`, `DEVID_P12_PASSWORD` (macOS) | The same with a Developer ID Application certificate |
+| `DEVID_PROFILES` (macOS, optional) | Only for apps with entitlements that need a profile |
 
 Each secret is set only in the env of the steps that use it. The job fails at once if `github.event_name` starts with `pull_request`, if the repository is a fork (`github.event.repository.fork`), or if a `workflow_run` was triggered from another repository (`github.event.workflow_run.head_repository`). Guard the calling job with an environment that only `main` and release tags may deploy to.
 
 Runner requirements:
 
-- **One job at a time per runner user.** Jobs running as the same user can read each other's process arguments (keychain and `.p12` passwords) and `$RUNNER_TEMP`, and race on the user's keychain search list and default keychain.
+- **One job at a time per runner user.** Jobs running as the same user can read each other's process arguments (keychain and `.p12` passwords) and `$RUNNER_TEMP`, and race on the user's keychain search list.
 - No keychain may carry over between jobs (own home per job, or wiped afterwards).
-- On a wiped home the sign job may make Xcode create a new Apple Development certificate on every run, and Apple caps how many a team can have. Run a dry run (`upload: false`) first, then check in App Store Connect whether a new certificate appeared.
+- The sign job must reach `www.apple.com`, and for the upload Apple's servers.
 - On runners whose job sandbox blocks `launchservicesd` or `mds`, the same dry run shows whether `xcodebuild -exportArchive` and `notarytool` need them.
 
 `environment` must name an existing environment that holds the secrets. A misspelled name makes GitHub create a new environment with no protection rules (and no secrets).

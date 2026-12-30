@@ -50,10 +50,6 @@ on:
         description: 'CFBundleVersion, e.g. 42 or 1.2.42; set as CURRENT_PROJECT_VERSION'
         type: string
         required: true
-      team-id:
-        description: 'Apple team ID; signs and checks the export'
-        type: string
-        required: true
       entitlements:
         description: 'One line for every app, extension, XPC service and system extension: <bundle id>=<file> or <bundle id>=none'
         type: string
@@ -84,8 +80,11 @@ on:
         required: false
         default: 60
     secrets:
+      ASC_TEAM_ID:
+        description: 'Apple team ID, 10 characters'
+        required: true
       ASC_KEY_ID:
-        description: 'App Store Connect API key ID'
+        description: 'App Store Connect API key ID, for the upload only'
         required: true
       ASC_ISSUER_ID:
         description: 'App Store Connect API issuer ID'
@@ -94,10 +93,13 @@ on:
         description: 'Base64 of the App Store Connect API key (.p8)'
         required: true
       DEVID_P12:
-        description: 'Base64 of a Developer ID Application certificate (.p12); empty uses cloud signing'
-        required: false
+        description: 'Base64 of a .p12 with one Developer ID Application certificate and its private key'
+        required: true
       DEVID_P12_PASSWORD:
         description: 'Password of DEVID_P12'
+        required: true
+      DEVID_PROFILES:
+        description: 'One line for every app or extension that needs one: base64 of its Developer ID provisioning profile'
         required: false
 
 permissions: {}
@@ -121,7 +123,6 @@ jobs:
       configuration: ${{ inputs.configuration }}
       xcode-version: ${{ inputs.xcode-version }}
       build-number: ${{ inputs.build-number }}
-      team-id: ${{ inputs.team-id }}
       entitlements: ${{ inputs.entitlements }}
       working-directory: ${{ inputs.working-directory }}
       artifact-name: ${{ inputs.artifact-name }}
@@ -129,8 +130,10 @@ jobs:
       upload: ${{ inputs.upload }}
       timeout-minutes: ${{ inputs.timeout-minutes }}
     secrets:
+      ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
       DEVID_P12: ${{ secrets.DEVID_P12 }}
       DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD }}
+      DEVID_PROFILES: ${{ secrets.DEVID_PROFILES }}

@@ -1,7 +1,7 @@
 name: Apple iOS TestFlight
 
-# Reusable workflow: archive an iOS app, sign it with Xcode cloud signing
-# (App Store Connect API key) and, with upload: true, upload it to TestFlight.
+# Reusable workflow: archive an iOS app, sign it with the given certificate and
+# profiles and, with upload: true, upload it to TestFlight.
 # The app is built in a job without secrets and signed in a second one, see
 # apple-sign.yml. upload: false is a dry run (build, sign and check only).
 # Refuses pull_request* events and forks.
@@ -55,10 +55,6 @@ on:
         description: 'CFBundleVersion, e.g. 42 or 1.2.42; set as CURRENT_PROJECT_VERSION'
         type: string
         required: true
-      team-id:
-        description: 'Apple team ID; signs and checks the export'
-        type: string
-        required: true
       entitlements:
         description: 'One line for every app, extension, XPC service and system extension: <bundle id>=<file> or <bundle id>=none'
         type: string
@@ -79,14 +75,26 @@ on:
         required: false
         default: 60
     secrets:
+      ASC_TEAM_ID:
+        description: 'Apple team ID, 10 characters'
+        required: true
       ASC_KEY_ID:
-        description: 'App Store Connect API key ID'
+        description: 'App Store Connect API key ID, for the upload only'
         required: true
       ASC_ISSUER_ID:
         description: 'App Store Connect API issuer ID'
         required: true
       ASC_KEY_P8:
         description: 'Base64 of the App Store Connect API key (.p8)'
+        required: true
+      DIST_P12:
+        description: 'Base64 of a .p12 with one Apple Distribution certificate and its private key'
+        required: true
+      DIST_P12_PASSWORD:
+        description: 'Password of DIST_P12'
+        required: true
+      DIST_PROFILES:
+        description: 'One line for every app and extension: base64 of its provisioning profile, made for that certificate'
         required: true
 
 permissions: {}
@@ -110,12 +118,15 @@ jobs:
       export-method: ${{ inputs.export-method }}
       xcode-version: ${{ inputs.xcode-version }}
       build-number: ${{ inputs.build-number }}
-      team-id: ${{ inputs.team-id }}
       entitlements: ${{ inputs.entitlements }}
       working-directory: ${{ inputs.working-directory }}
       upload: ${{ inputs.upload }}
       timeout-minutes: ${{ inputs.timeout-minutes }}
     secrets:
+      ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      DIST_P12: ${{ secrets.DIST_P12 }}
+      DIST_P12_PASSWORD: ${{ secrets.DIST_P12_PASSWORD }}
+      DIST_PROFILES: ${{ secrets.DIST_PROFILES }}

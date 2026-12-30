@@ -39,6 +39,9 @@ jobs:
       - name: Signing and checking steps on made-up apps
         run: tests/test-apple-steps.py "$RUNNER_TEMP/apple-steps"
 
+      - name: Certificate and profile steps with throwaway certificates
+        run: tests/test-apple-certificate.py "$RUNNER_TEMP/apple-certificate"
+
   action:
     name: check-pr-title action
     runs-on: ubuntu-24.04
