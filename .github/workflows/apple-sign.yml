@@ -152,7 +152,7 @@ jobs:
               id: .PRODUCT_BUNDLE_IDENTIFIER, name: .EXECUTABLE_NAME,
               file: ((.CODE_SIGN_ENTITLEMENTS // "") as $f
                 | if $f == "" then "" elif $f | startswith("/") then $f else .SRCROOT + "/" + $f end | ltrimstr($repo)),
-              generated: (with_entries(select((.value | IN("", "NO") | not) and (.key | test("^(ENABLE_(APP_SANDBOX|USER_SELECTED_FILES|(INCOMING|OUTGOING)_NETWORK_CONNECTIONS|(FILE|RESOURCE)_ACCESS_.+)|RUNTIME_EXCEPTION_.+|AUTOMATION_APPLE_EVENTS|REGISTER_APP_GROUPS)$")))) | keys)
+              generated: (with_entries(select((.value | IN("", "NO") | not) and (.key | test("^(ENABLE_(APP_SANDBOX|USER_SELECTED_FILES|(INCOMING|OUTGOING)_NETWORK_CONNECTIONS|(FILE|RESOURCE)_ACCESS_.+)|RUNTIME_EXCEPTION_.+|AUTOMATION_APPLE_EVENTS)$")))))
             }]' > "$WORK_DIR/targets.json"
           # One tar: an artifact alone would lose links and permissions.
           COPYFILE_DISABLE=1 tar -C "$WORK_DIR" -cf "$WORK_DIR/archive.tar" targets.json app.xcarchive
@@ -188,14 +188,18 @@ jobs:
       TEAM_ID: ${{ inputs.team-id }}
       # Shared by the two Python steps below.
       CODE_PY: |
-        import hashlib, json, os, plistlib, re, subprocess, sys, tarfile, unicodedata
+        import hashlib, json, os, plistlib, re, shutil, subprocess, sys, tarfile, unicodedata
         from pathlib import Path
 
         WORK, TEAM, MACOS = Path(os.environ['WORK_DIR']), os.environ['TEAM_ID'], os.environ['PLATFORM'] == 'macOS'
         MUST_NAME = ('.app', '.appex', '.xpc', '.systemextension')
 
+        def safe(message):
+            """Names from the build are printed too: none may give the runner a command."""
+            return str(message).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A').replace('##[', '## [')
+
         def fail(message):
-            print(f'::error::{message}')
+            print(f'::error::{safe(message)}')
             sys.exit(1)
 
         def run(*command):
@@ -237,7 +241,12 @@ jobs:
                 if at.name == 'Resources' and at.parent.parent.name == 'Versions':
                     root = programs = at.parent
                 plist = plistlib.loads(info.read_bytes())
-                main = programs / plist.get('CFBundleExecutable', '')
+                name = plist.get('CFBundleExecutable', '')
+                if not isinstance(name, str) or '/' in name or name in ('.', '..'):
+                    fail(f'{info.relative_to(app)}: CFBundleExecutable is not a plain file name: {name}')
+                main = programs / name
+                if name and main.exists() and main.resolve() != app.resolve() / main.relative_to(app):
+                    fail(f'{info.relative_to(app)}: CFBundleExecutable is reached through a link: {name}')
                 if main.is_file() and macho_type(main) is not None:
                     mains.add(main)
                     key = plist.get('CFBundleIdentifier', '') if root.suffix in MUST_NAME else str(root.relative_to(app))
@@ -249,6 +258,8 @@ jobs:
             apps = sorted(folder.glob('*.app'))
             if len(apps) != 1:
                 fail(f'{len(apps)} apps in {folder.name}, expected one.')
+            if apps[0].is_symlink():
+                fail(f'{apps[0].name} is a link.')
             return apps[0]
     steps:
       - name: Checkout as data
@@ -263,7 +274,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ env.ARCHIVE }}
-          path: ${{ runner.temp }}/versionizer-apple
+          # A folder of its own: only archive.tar is taken from it, whatever else the build put into the artifact.
+          path: ${{ runner.temp }}/versionizer-apple/download
 
       - name: Unpack, compare and add the entitlements
         shell: /usr/bin/python3 -I {0}
@@ -277,25 +289,63 @@ jobs:
           import os
           exec(os.environ['CODE_PY'])
 
-          def unpack(tar):
-              """Only files, folders and links that stay inside; nothing is written through a link."""
-              def folded(path):
-                  return unicodedata.normalize('NFD', path).casefold()
+          FILE, FOLDER, LINK = (tarfile.REGTYPE, tarfile.AREGTYPE), (tarfile.DIRTYPE,), (tarfile.SYMTYPE,)
 
+          def allowed(m, listed):
+              """The file targets.json, the folder app.xcarchive and, in a folder already listed, plain files, folders and links."""
+              if m.name in ('targets.json', 'app.xcarchive'):
+                  return m.type in (FILE if m.name == 'targets.json' else FOLDER)
+              parent, _, name = m.name.rpartition('/')
+              return (m.type in FILE + FOLDER + LINK and name not in ('', '.', '..') and not re.search(r'[\x00-\x1f\x7f]', name)
+                      and parent in listed and listed[parent].type in FOLDER)
+
+          def stays_inside(link, listed):
+              """Follows a link through the list as the system would: every step must be listed, in app.xcarchive."""
+              at, todo, links = link.name.split('/')[:-1], [link.linkname], 0
+              while todo:
+                  path = todo.pop(0)
+                  if path.startswith('/') or links > 32:
+                      return False
+                  part, _, rest = path.partition('/')
+                  if rest:
+                      todo.insert(0, rest.lstrip('/'))
+                  if part in ('', '.'):
+                      continue
+                  at = at[:-1] if part == '..' else at + [part]
+                  found = listed.get('/'.join(at))
+                  if found is None or at[0] != 'app.xcarchive':
+                      return False
+                  if found.type in LINK:
+                      at, links = at[:-1], links + 1
+                      todo.insert(0, found.linkname)
+              return True
+
+          def unpack(tar):
+              """Checks the whole list before anything is written. Links come last, so nothing is written through one."""
               with tarfile.open(tar) as archive:
-                  members = archive.getmembers()
-                  links = {folded(m.name) for m in members if m.issym()}
+                  members, listed, names = archive.getmembers(), {}, set()
                   for m in members:
-                      parts = m.name.split('/')
-                      inside = parts[0] in ('app.xcarchive', 'targets.json') and '..' not in parts
-                      if m.issym():
-                          target = os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname))
-                          inside = inside and not m.linkname.startswith('/') and target.split('/')[0] == 'app.xcarchive'
-                      through = any(folded('/'.join(parts[:i])) in links for i in range(1, len(parts)))
-                      if not inside or through or not (m.isfile() or m.isdir() or m.issym()):
+                      # The file system takes names that differ only in case or in the form of their accents for the same.
+                      folded = unicodedata.normalize('NFD', unicodedata.normalize('NFD', m.name).casefold())
+                      if folded in names or not allowed(m, listed):
                           fail(f'The archive holds something that does not belong there: {m.name}')
-                      m.mode &= 0o755
-                  archive.extractall(WORK, members)
+                      names.add(folded)
+                      listed[m.name] = m
+                  for m in members:
+                      if m.type in LINK and not stays_inside(m, listed):
+                          fail(f'The archive holds a link that does not belong there: {m.name}')
+                  # mkdir and mode x fail on anything that is there already.
+                  for m in members:
+                      path = WORK / m.name
+                      if m.type in FOLDER:
+                          path.mkdir()
+                      elif m.type in FILE:
+                          with archive.extractfile(m) as source, open(path, 'xb') as target:
+                              shutil.copyfileobj(source, target)
+                          path.chmod(0o755 if m.mode & 0o100 else 0o644)
+                  for m in members:
+                      if m.type in LINK:
+                          (WORK / m.name).symlink_to(m.linkname)
 
           def parse_input(text):
               named = {}
@@ -319,13 +369,47 @@ jobs:
                   fail(f'{file}: a variable that cannot be filled in: {left.group(0)}')
               return plistlib.loads(text.encode())
 
+          # The entitlements Xcode adds for build settings, all com.apple.security.… (swift-build, ProductPackaging.swift).
+          SETTINGS = {
+              'ENABLE_APP_SANDBOX': 'app-sandbox',
+              'ENABLE_INCOMING_NETWORK_CONNECTIONS': 'network.server',
+              'ENABLE_OUTGOING_NETWORK_CONNECTIONS': 'network.client',
+              'ENABLE_USER_SELECTED_FILES': 'files.user-selected',
+              'ENABLE_FILE_ACCESS_DOWNLOADS_FOLDER': 'files.downloads',
+              'ENABLE_FILE_ACCESS_PICTURE_FOLDER': 'assets.pictures',
+              'ENABLE_FILE_ACCESS_MUSIC_FOLDER': 'assets.music',
+              'ENABLE_FILE_ACCESS_MOVIES_FOLDER': 'assets.movies',
+              'ENABLE_RESOURCE_ACCESS_AUDIO_INPUT': 'device.audio-input',
+              'ENABLE_RESOURCE_ACCESS_BLUETOOTH': 'device.bluetooth',
+              'ENABLE_RESOURCE_ACCESS_CALENDARS': 'personal-information.calendars',
+              'ENABLE_RESOURCE_ACCESS_CAMERA': 'device.camera',
+              'ENABLE_RESOURCE_ACCESS_CONTACTS': 'personal-information.addressbook',
+              'ENABLE_RESOURCE_ACCESS_LOCATION': 'personal-information.location',
+              'ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY': 'personal-information.photos-library',
+              'ENABLE_RESOURCE_ACCESS_PRINTING': 'print',
+              'ENABLE_RESOURCE_ACCESS_USB': 'device.usb',
+              'AUTOMATION_APPLE_EVENTS': 'automation.apple-events',
+              'RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES': 'cs.allow-dyld-environment-variables',
+              'RUNTIME_EXCEPTION_ALLOW_JIT': 'cs.allow-jit',
+              'RUNTIME_EXCEPTION_ALLOW_UNSIGNED_EXECUTABLE_MEMORY': 'cs.allow-unsigned-executable-memory',
+              'RUNTIME_EXCEPTION_DEBUGGING_TOOL': 'cs.debugger',
+              'RUNTIME_EXCEPTION_DISABLE_EXECUTABLE_PAGE_PROTECTION': 'cs.disable-executable-page-protection',
+              'RUNTIME_EXCEPTION_DISABLE_LIBRARY_VALIDATION': 'cs.disable-library-validation',
+          }
+
+          def from_setting(setting, value):
+              if setting not in SETTINGS:
+                  fail(f'{setting} = {value}: this workflow does not know which entitlement Xcode adds for it')
+              access = {'readonly': '.read-only', 'readwrite': '.read-write'}.get(value.lower(), '')
+              return f'com.apple.security.{SETTINGS[setting]}{access}'
+
           def compare_with_project(targets, named, items):
               """What Xcode would have signed each target with must not be missing in the input."""
               if not targets:
                   fail('No build settings to compare the input entitlements with.')
               for key in named.keys() - {t['id'] for t in targets}:
                   if named[key] == 'none':
-                      print(f'::warning::{key}: Xcode lists no build settings for it, so "none" is taken on trust.')
+                      print(f'::warning::{safe(key)}: Xcode lists no build settings for it, so "none" is taken on trust.')
               for target in targets:
                   item = next((i for i in items if i.key == target['id'] or i.path.name == target['name']), None)
                   if item is None:
@@ -333,13 +417,15 @@ jobs:
                   given = named.get(item.key, 'none')
                   if target['file'] and (given == 'none' or os.path.normpath(os.path.join(os.environ['SOURCE'], given)) != os.path.normpath(target['file'])):
                       fail(f'{item.key}: the project signs with {target["file"]}, the input entitlements says {given}')
-                  if MACOS and target['generated'] and given == 'none':
-                      fail(f'{item.key}: {", ".join(target["generated"])} add entitlements; write them into a file and name it')
-                  if MACOS and 'ENABLE_APP_SANDBOX' in target['generated'] and filled(given, item.key).get('com.apple.security.app-sandbox') is not True:
-                      fail(f'{item.key}: ENABLE_APP_SANDBOX is set, but {given} has no com.apple.security.app-sandbox')
+                  if MACOS and target['generated']:
+                      held = {} if given == 'none' else filled(given, item.key)
+                      added = {setting: from_setting(setting, value) for setting, value in target['generated'].items()}
+                      missing = [f'{e} ({setting})' for setting, e in added.items() if held.get(e) is not True]
+                      if missing:
+                          fail(f'{item.key}: Xcode would add these for build settings, write them into its entitlements file: {", ".join(missing)}')
 
           def main():
-              tar = WORK / 'archive.tar'
+              tar = WORK / 'download/archive.tar'
               # Guards the transport only: the build job computed it.
               if hashlib.sha256(tar.read_bytes()).hexdigest() != os.environ['SHA256']:
                   fail('The archive is not the one the build job handed over.')
@@ -367,7 +453,7 @@ jobs:
                       (WORK / 'entitlements.plist').write_bytes(plistlib.dumps(filled(given, item.key)))
                       command += ['--entitlements', str(WORK / 'entitlements.plist')]
                   run(*command, str(item.path))
-                  print(f'{item.path.relative_to(app.parent)}: {given}')
+                  print(f'signed {safe(item.path.relative_to(app.parent))}: {safe(given)}')
 
           main()
 
@@ -488,7 +574,7 @@ jobs:
               items = code_in(archived)
               found = [f'{i.path.relative_to(archived.parent)} {p}' for i in items for p in problems(i, exported / i.path.relative_to(archived))]
               for problem in found:
-                  print(f'::error::{problem}')
+                  print(f'::error::{safe(problem)}')
               if found or not items:
                   fail('The exported app is not what was archived; nothing is uploaded.')
               print(f'{len(items)} pieces of code checked')
@@ -507,6 +593,7 @@ jobs:
             --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
 
       - name: Notarize and staple
+        id: notarize
         if: inputs.upload && inputs.platform == 'macOS'
         env:
           WORK_DIR: ${{ runner.temp }}/versionizer-apple
@@ -528,15 +615,17 @@ jobs:
           fi
           xcrun stapler staple "$app"
           # Zip with ditto: upload-artifact drops symlinks and permissions inside the bundle.
-          mkdir -p "$WORK_DIR/dist"
-          ditto -c -k --keepParent "$app" "$WORK_DIR/dist/$(basename "$app" .app).zip"
+          mkdir "$WORK_DIR/dist"
+          zip="$WORK_DIR/dist/$(basename "$app" .app).zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
 
       - name: Upload the notarized app
         if: inputs.upload && inputs.platform == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-name || format('{0}-{1}', inputs.scheme, inputs.build-number) }}
-          path: ${{ runner.temp }}/versionizer-apple/dist/*.zip
+          path: ${{ steps.notarize.outputs.zip }}
           if-no-files-found: error
 
       - name: Clean up
@@ -564,6 +653,8 @@ jobs:
           API: ${{ github.api_url }}/repos/${{ github.repository }}/actions
         run: |
           call() { printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl -fsS --retry 3 -K - "$@"; }
-          for id in $(call "$API/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | jq -r '.artifacts[] | select(.name == env.ARCHIVE) | .id'); do
+          # Not inside the for line: a failed call would count as an empty list there.
+          ids="$(call "$API/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | jq -r '.artifacts[] | select(.name == env.ARCHIVE) | .id')"
+          for id in $ids; do
             call -X DELETE "$API/artifacts/$id"
           done
