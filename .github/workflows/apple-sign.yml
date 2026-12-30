@@ -123,8 +123,11 @@ jobs:
           echo "Xcode $found"
           if [ -n "$XCODE_MINIMUM" ]; then
             [[ "$XCODE_MINIMUM" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || { echo "::error::xcode-minimum must be a version such as 26.1."; exit 1; }
+            # 26.1 and 26.1.0 are the same version.
+            three() { local v="$1"; while [[ "$v" != *.*.* ]]; do v="$v.0"; done; echo "$v"; }
+            least="$(three "$XCODE_MINIMUM")"
             # Both machines are asked: a job may have landed on another runner than usual.
-            if [ -z "$found" ] || [ "$(printf '%s\n' "$XCODE_MINIMUM" "$found" | sort -V | sed -n 1p)" != "$XCODE_MINIMUM" ]; then
+            if [ -z "$found" ] || [ "$(printf '%s\n' "$least" "$(three "$found")" | sort -V | sed -n 1p)" != "$least" ]; then
               echo "::error::This machine has Xcode ${found:-of an unknown version}, the workflow asks for $XCODE_MINIMUM or newer."
               exit 1
             fi
@@ -789,9 +792,10 @@ jobs:
           API_PRIVATE_KEYS_DIR="$WORK_DIR/keys" xcrun altool --upload-app -f "$ipa" -t ios \
             --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$WORK_DIR/altool.log" || ended=$?
           # altool may end with 0 although Apple refused the build, so it must also say that it worked.
+          # Newer ones put the file's name in between: UPLOAD 'Demo.ipa' SUCCEEDED with no errors.
           # Whatever else it says counts as a failure, and the unsigned archive stays.
-          if [ "$ended" != 0 ] || ! grep -Eq "UPLOAD SUCCEEDED( with no errors|[[:space:]]*$)|No errors uploading" "$WORK_DIR/altool.log" \
-            || grep -q "UPLOAD FAILED" "$WORK_DIR/altool.log"; then
+          if [ "$ended" != 0 ] || ! grep -Eq "UPLOAD( '.*')? SUCCEEDED( with no errors|[[:space:]]*$)|No errors uploading" "$WORK_DIR/altool.log" \
+            || grep -Eq "UPLOAD( '.*')? FAILED" "$WORK_DIR/altool.log"; then
             echo "::error::altool ended with $ended and does not confirm the upload. Look into App Store Connect before the next try: the build number may be used up."
             exit 1
           fi

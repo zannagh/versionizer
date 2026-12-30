@@ -144,6 +144,11 @@ def uploads(fresh):
     for name, output, code, good in (
         ('altool says it worked', prefix + 'UPLOAD SUCCEEDED with no errors', 0, True),
         ('altool of Xcode 14', prefix + "UPLOAD SUCCEEDED\nDelivery UUID: 1\nNo errors uploading 'Demo.ipa'", 0, True),
+        ('altool of Xcode 27.3, with the name', prefix + "UPLOAD 'Demo App.ipa' SUCCEEDED with no errors", 0, True),
+        ('a name with a quote', prefix + "UPLOAD 'Demo's App.ipa' SUCCEEDED with no errors, 2 warnings", 0, True),
+        ('exit 0, but failed with the name', "No errors uploading\nUPLOAD 'Demo App.ipa' FAILED with 1 error", 0, False),
+        ('exit 0, success with the name and errors', "UPLOAD 'Demo App.ipa' SUCCEEDED with 1 error", 0, False),
+        ('exit 0, a name that says it worked', "UPLOAD 'UPLOAD SUCCEEDED with no errors' FAILED with 1 error", 0, False),
         ('exit 0, but refused', 'ERROR: [altool] The bundle version must be higher than the previously uploaded version.', 0, False),
         ('exit 0, but failed in words', 'UPLOAD FAILED with 1 error', 0, False),
         ('exit 0, success with errors', 'UPLOAD SUCCEEDED with 1 error', 0, False),
@@ -165,7 +170,8 @@ def xcodes(fresh):
     for has, minimum, good, text in (
         ('27.2', '27.2', True, 'Xcode 27.2'), ('27.10', '27.2', True, 'Xcode 27.10'), ('28.0', '27.2', True, 'Xcode 28.0'),
         ('27.1.1', '27.2', False, 'has Xcode 27.1.1'), ('26.4', '27.2', False, 'has Xcode 26.4'),
-        ('27.1', '', True, 'Xcode 27.1'), ('27.2', 'latest', False, 'xcode-minimum must be'),
+        ('26.1', '26.1.0', True, 'Xcode 26.1'), ('26.1.0', '26.1', True, 'Xcode 26.1.0'), ('26.1', '26.1.1', False, 'has Xcode 26.1,'),
+        ('26.1', '26', True, 'Xcode 26.1'), ('27.1', '', True, 'Xcode 27.1'), ('27.2', 'latest', False, 'xcode-minimum must be'),
     ):
         machine = Machine(fresh())
         machine.tool('xcodebuild', f'echo "Xcode {has}"; echo "Build version 1A1"\n')
