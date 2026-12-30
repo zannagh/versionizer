@@ -19,6 +19,7 @@ on:
       configuration: { type: string, required: false, default: 'Release' }
       export-method: { type: string, required: true }
       xcode-version: { type: string, required: false, default: '' }
+      xcode-minimum: { type: string, required: false, default: '' }
       build-number: { type: string, required: true }
       entitlements: { type: string, required: true }
       working-directory: { type: string, required: false, default: '.' }
@@ -108,13 +109,25 @@ jobs:
         name: Select Xcode
         env:
           XCODE_VERSION: ${{ inputs.xcode-version }}
+          XCODE_MINIMUM: ${{ inputs.xcode-minimum }}
         run: |
           case "$XCODE_VERSION" in *$'\n'*|*$'\r'*) echo "::error::xcode-version must be a single line."; exit 1 ;; esac
           if [ -n "$XCODE_VERSION" ]; then
             app="$XCODE_VERSION"
             [[ "$app" == /* ]] || app="/Applications/Xcode_$XCODE_VERSION.app"
             [ -d "$app/Contents/Developer" ] || { echo "::error::No Xcode at $app."; exit 1; }
-            echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$app/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          found="$(xcodebuild -version | sed -nE 's/^Xcode ([0-9]+(\.[0-9]+)*).*/\1/p')"
+          echo "Xcode $found"
+          if [ -n "$XCODE_MINIMUM" ]; then
+            [[ "$XCODE_MINIMUM" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || { echo "::error::xcode-minimum must be a version such as 26.1."; exit 1; }
+            # Both machines are asked: a job may have landed on another runner than usual.
+            if [ -z "$found" ] || [ "$(printf '%s\n' "$XCODE_MINIMUM" "$found" | sort -V | sed -n 1p)" != "$XCODE_MINIMUM" ]; then
+              echo "::error::This machine has Xcode ${found:-of an unknown version}, the workflow asks for $XCODE_MINIMUM or newer."
+              exit 1
+            fi
           fi
 
       - name: Archive without signing
@@ -277,10 +290,12 @@ jobs:
           DEVID_P12: ${{ secrets.DEVID_P12 != '' }}
           DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD != '' }}
           UPLOAD: ${{ inputs.upload }}
+          EXPORT_METHOD: ${{ inputs.export-method }}
         run: |
           needed=(ASC_TEAM_ID DIST_P12 DIST_P12_PASSWORD DIST_PROFILES)
           if [ "$PLATFORM" = macOS ]; then needed=(ASC_TEAM_ID DEVID_P12 DEVID_P12_PASSWORD); fi
-          if [ "$UPLOAD" = true ]; then needed+=(ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8); fi
+          # app-store-connect: a dry run asks App Store Connect for the highest build number too.
+          if [ "$UPLOAD" = true ] || [ "$EXPORT_METHOD" = app-store-connect ]; then needed+=(ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8); fi
           missing=()
           for name in "${needed[@]}"; do
             [ "${!name}" = true ] || missing+=("$name")
@@ -290,6 +305,89 @@ jobs:
             exit 1
           fi
           [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::ASC_TEAM_ID is not a 10 character Apple team ID."; exit 1; }
+
+      # Before anything of the build is on the machine. The key goes to openssl through a pipe, never to the disk.
+      - name: Compare the build number with App Store Connect
+        if: inputs.export-method == 'app-store-connect'
+        shell: /usr/bin/python3 -I {0}
+        env:
+          WORK_DIR: ${{ runner.temp }}/versionizer-apple
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          import os
+          exec(os.environ['CODE_PY'])
+          import base64, binascii, tempfile, time
+          from urllib.parse import urlencode
+
+          API = 'https://api.appstoreconnect.apple.com/v1/'
+
+          def b64(data):
+              return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+          def token():
+              """A JWT for ten minutes, signed with ES256."""
+              try:
+                  key = base64.b64decode(''.join(os.environ['ASC_KEY_P8'].split()), validate=True)
+              except binascii.Error:
+                  key = b''
+              if b'PRIVATE KEY' not in key:
+                  fail('ASC_KEY_P8 is not a base64 encoded .p8 key.')
+              now = int(time.time())
+              head = {'alg': 'ES256', 'kid': os.environ['ASC_KEY_ID'], 'typ': 'JWT'}
+              claims = {'iss': os.environ['ASC_ISSUER_ID'], 'iat': now, 'exp': now + 600, 'aud': 'appstoreconnect-v1'}
+              text = '.'.join(b64(json.dumps(part).encode()) for part in (head, claims))
+              with tempfile.NamedTemporaryFile() as file:
+                  file.write(text.encode())
+                  file.flush()
+                  done = subprocess.run(['/usr/bin/openssl', 'dgst', '-sha256', '-sign', '/dev/stdin', file.name], input=key, capture_output=True)
+              der = done.stdout
+              if done.returncode != 0 or der[:1] != b'\x30':
+                  fail('openssl cannot sign with ASC_KEY_P8.')
+              # openssl gives SEQUENCE(INTEGER r, INTEGER s), a JWT wants both as 32 bytes.
+              middle = 4 + der[3]
+              r, s = der[4:middle], der[middle + 2:middle + 2 + der[middle + 1]]
+              return text + '.' + b64(b''.join(int.from_bytes(n, 'big').to_bytes(32, 'big') for n in (r, s)))
+
+          def get(url, bearer):
+              # The token is for Apple alone, also when an answer names the next page.
+              if not url.startswith(API):
+                  fail('App Store Connect names a next page elsewhere.')
+              done = subprocess.run(['curl', '-gsS', '--retry', '3', '--max-time', '60', '-K', '-', '-w', '\n%{http_code}', url],
+                                    input=f'header = "Authorization: Bearer {bearer}"\n', capture_output=True, text=True)
+              body, _, status = done.stdout.rpartition('\n')
+              if done.returncode != 0 or status != '200':
+                  hint = {'401': ': the key, its ID or the issuer ID is wrong, or the key was revoked', '403': ': the role of the key may not read this'}
+                  fail(f'App Store Connect did not answer (HTTP {status or "none"}{hint.get(status, "")}). {done.stderr.strip()}')
+              return json.loads(body)
+
+          def number(text):
+              if not re.fullmatch(r'[0-9]+(\.[0-9]+){0,2}', text):
+                  fail(f'Not a build number: {text}')
+              return tuple(([int(part) for part in text.split('.')] + [0, 0])[:3])
+
+          def main():
+              ids = [line.partition('=')[0].strip() for line in os.environ['ENTITLEMENTS'].splitlines() if line.strip()]
+              bearer = token()
+              # Extensions have no entry of their own there, so of all the ids one is an app.
+              found = get(API + 'apps?' + urlencode({'filter[bundleId]': ','.join(ids), 'limit': 200}), bearer)['data']
+              apps = [app for app in found if app['attributes']['bundleId'] in ids]
+              if len(apps) != 1:
+                  fail(f'App Store Connect has {len(apps)} apps for {", ".join(ids)}, expected one.')
+              builds, url = [], API + 'builds?' + urlencode({'filter[app]': apps[0]['id'], 'fields[builds]': 'version', 'limit': 200})
+              while url:
+                  page = get(url, bearer)
+                  builds += [build['attributes']['version'] for build in page['data']]
+                  url = page.get('links', {}).get('next')
+              wanted, highest = os.environ['BUILD_NUMBER'], max(builds, key=number, default=None)
+              if highest is not None and number(wanted) <= number(highest):
+                  fail(f'Build number {wanted} is not higher than {highest}, the highest in App Store Connect.')
+              print(f'build number {wanted}, highest in App Store Connect: {highest or "none yet"}')
+
+          main()
 
       - name: Checkout as data
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -687,8 +785,16 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           ipa="$(find "$WORK_DIR/export" -maxdepth 1 -name '*.ipa' -print -quit)"
+          ended=0
           API_PRIVATE_KEYS_DIR="$WORK_DIR/keys" xcrun altool --upload-app -f "$ipa" -t ios \
-            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$WORK_DIR/altool.log" || ended=$?
+          # altool may end with 0 although Apple refused the build, so it must also say that it worked.
+          # Whatever else it says counts as a failure, and the unsigned archive stays.
+          if [ "$ended" != 0 ] || ! grep -Eq "UPLOAD SUCCEEDED( with no errors|[[:space:]]*$)|No errors uploading" "$WORK_DIR/altool.log" \
+            || grep -q "UPLOAD FAILED" "$WORK_DIR/altool.log"; then
+            echo "::error::altool ended with $ended and does not confirm the upload. Look into App Store Connect before the next try: the build number may be used up."
+            exit 1
+          fi
 
       - name: Notarize and staple
         id: notarize
@@ -745,7 +851,7 @@ jobs:
           fi
           rm -rf -- "$work"
 
-      # After a failure it stays for its one day, so that this job alone can be run again.
+      # Only after success. After a failure, also of the upload, it stays for its one day, so that this job alone can be run again.
       - name: Delete the unsigned archive
         env:
           GH_TOKEN: ${{ github.token }}

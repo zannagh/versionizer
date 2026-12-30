@@ -42,6 +42,9 @@ jobs:
       - name: Certificate and profile steps with throwaway certificates
         run: tests/test-apple-certificate.py "$RUNNER_TEMP/apple-certificate"
 
+      - name: Build number, Xcode version and upload result with stand-ins for Apple
+        run: tests/test-apple-store.py "$RUNNER_TEMP/apple-store"
+
   action:
     name: check-pr-title action
     runs-on: ubuntu-24.04

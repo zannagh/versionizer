@@ -46,6 +46,11 @@ on:
         type: string
         required: false
         default: ''
+      xcode-minimum:
+        description: 'Oldest Xcode both jobs accept, e.g. 26.1; an older one ends the run before the build. Empty: any'
+        type: string
+        required: false
+        default: ''
       build-number:
         description: 'CFBundleVersion, e.g. 42 or 1.2.42; set as CURRENT_PROJECT_VERSION'
         type: string
@@ -84,7 +89,7 @@ on:
         description: 'Apple team ID, 10 characters'
         required: true
       ASC_KEY_ID:
-        description: 'App Store Connect API key ID, for the upload only'
+        description: 'App Store Connect API key ID, for the build number check and the upload'
         required: true
       ASC_ISSUER_ID:
         description: 'App Store Connect API issuer ID'
@@ -122,6 +127,7 @@ jobs:
       workspace: ${{ inputs.workspace }}
       configuration: ${{ inputs.configuration }}
       xcode-version: ${{ inputs.xcode-version }}
+      xcode-minimum: ${{ inputs.xcode-minimum }}
       build-number: ${{ inputs.build-number }}
       entitlements: ${{ inputs.entitlements }}
       working-directory: ${{ inputs.working-directory }}
